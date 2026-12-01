@@ -1,6 +1,7 @@
 import os
 import time
 import joblib
+import psycopg2
 import requests
 import pandas as pd
 import streamlit as st
@@ -11,7 +12,6 @@ from nba_api.stats.endpoints import leaguegamelog, playergamelogs
 st.set_page_config(page_title="NBA Predictor IA v3", page_icon="🏀", layout="wide")
 
 ARCHIVO_MODELO = "modelo_nba_v3.pkl"
-ARCHIVO_LOG = "historial_pronosticos.csv"
 MAPA_ESPN = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
 
 NOMBRES_EQUIPOS = {
@@ -33,6 +33,96 @@ CONFIG_PORCENTAJES = {
     "CONFIANZA": st.column_config.NumberColumn("Confianza", format="%.1f%%"),
 }
 
+# --- CONEXIÓN Y OPERACIONES EN NEON POSTGRESQL ---
+def get_db_connection():
+    db_url = st.secrets.get("DATABASE_URL") or os.getenv("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("Falta configurar DATABASE_URL en los Secrets de Streamlit.")
+    return psycopg2.connect(db_url)
+
+def inicializar_tabla():
+    query = """
+    CREATE TABLE IF NOT EXISTS pronosticos_nba (
+        game_id VARCHAR(32) PRIMARY KEY,
+        fecha VARCHAR(10) NOT NULL,
+        local VARCHAR(10) NOT NULL,
+        visitante VARCHAR(10) NOT NULL,
+        prob_local DOUBLE PRECISION NOT NULL,
+        prob_vis DOUBLE PRECISION NOT NULL,
+        pick_ia VARCHAR(10) NOT NULL,
+        confianza DOUBLE PRECISION NOT NULL,
+        bajas_loc TEXT,
+        bajas_vis TEXT,
+        ganador_real VARCHAR(10),
+        acerto INTEGER
+    );
+    """
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query)
+
+def guardar_pronosticos_db(df_hoy: pd.DataFrame):
+    inicializar_tabla()
+    upsert_sql = """
+    INSERT INTO pronosticos_nba (
+        game_id, fecha, local, visitante, prob_local, prob_vis,
+        pick_ia, confianza, bajas_loc, bajas_vis, ganador_real, acerto
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (game_id) DO UPDATE SET
+        prob_local = EXCLUDED.prob_local,
+        prob_vis = EXCLUDED.prob_vis,
+        pick_ia = EXCLUDED.pick_ia,
+        confianza = EXCLUDED.confianza,
+        bajas_loc = EXCLUDED.bajas_loc,
+        bajas_vis = EXCLUDED.bajas_vis;
+    """
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            for _, r in df_hoy.iterrows():
+                cur.execute(upsert_sql, (
+                    str(r["GAME_ID"]), r["FECHA"], r["LOCAL"], r["VISITANTE"],
+                    float(r["PROB_LOCAL"]), float(r["PROB_VIS"]),
+                    r["PICK_IA"], float(r["CONFIANZA"]),
+                    r["BAJAS_LOC"], r["BAJAS_VIS"], None, None
+                ))
+
+def leer_historial_db() -> pd.DataFrame:
+    inicializar_tabla()
+    query = """
+    SELECT
+        fecha AS "FECHA",
+        game_id AS "GAME_ID",
+        local AS "LOCAL",
+        visitante AS "VISITANTE",
+        prob_local AS "PROB_LOCAL",
+        prob_vis AS "PROB_VIS",
+        pick_ia AS "PICK_IA",
+        confianza AS "CONFIANZA",
+        bajas_loc AS "BAJAS_LOC",
+        bajas_vis AS "BAJAS_VIS",
+        ganador_real AS "GANADOR_REAL",
+        acerto AS "ACERTO"
+    FROM pronosticos_nba
+    ORDER BY fecha DESC, game_id DESC;
+    """
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query)
+            filas = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+    return pd.DataFrame(filas, columns=cols)
+
+def actualizar_resultado_db(game_id: str, ganador_real: str, acerto: int):
+    sql = """
+    UPDATE pronosticos_nba
+    SET ganador_real = %s, acerto = %s
+    WHERE game_id = %s;
+    """
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (ganador_real, int(acerto), str(game_id)))
+
+# --- FUNCIONES DEL MODELO Y API ---
 def preparar_vista_bonita(df: pd.DataFrame) -> pd.DataFrame:
     df_vista = df.copy()
     for col in ["PROB_VIS", "PROB_LOCAL", "CONFIANZA"]:
@@ -189,7 +279,7 @@ with tab1:
 
     hoy = fecha_sel.strftime("%Y-%m-%d")
 
-    if st.button("🚀 Analizar partidos de esta fecha y guardar en bitácora", type="primary"):
+    if st.button("🚀 Analizar partidos y guardar en Neon PostgreSQL", type="primary"):
         with st.spinner("Calculando probabilidades y descargando bajas en vivo..."):
             stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, origen = cargar_datos_temporada()
             bajas_espn = obtener_bajas_espn(incluir_doubtful)
@@ -230,48 +320,47 @@ with tab1:
                     use_container_width=True,
                     hide_index=True
                 )
-                if os.path.exists(ARCHIVO_LOG):
-                    df_ant = pd.read_csv(ARCHIVO_LOG, dtype={"GAME_ID": str})
-                    df_ant = df_ant[df_ant["FECHA"] != hoy]
-                    df_guardado = pd.concat([df_ant, df_hoy], ignore_index=True)
-                else:
-                    df_guardado = df_hoy
-                df_guardado.to_csv(ARCHIVO_LOG, index=False)
-                st.success(f"✅ {len(df_hoy)} pronósticos guardados en {ARCHIVO_LOG}")
+                guardar_pronosticos_db(df_hoy)
+                st.success(f"✅ {len(df_hoy)} pronósticos guardados permanentemente en Neon PostgreSQL.")
             else:
                 st.warning("No hay partidos programados para esta fecha.")
 
 with tab2:
     if st.button("🔄 Verificar resultados oficiales"):
-        if os.path.exists(ARCHIVO_LOG):
-            df_log = pd.read_csv(ARCHIVO_LOG, dtype={"GAME_ID": str})
-            fechas_pendientes = df_log[df_log["GANADOR_REAL"].isna()]["FECHA"].unique()
-            ganadores = {}
-            for f in fechas_pendientes:
-                for p in obtener_cartelera_espn(f):
-                    if p["GANADOR_REAL"]:
-                        ganadores[str(p["GAME_ID"])] = p["GANADOR_REAL"]
+        df_log = leer_historial_db()
+        fechas_pendientes = df_log[df_log["GANADOR_REAL"].isna()]["FECHA"].unique()
+        ganadores = {}
+        for f in fechas_pendientes:
+            for p in obtener_cartelera_espn(f):
+                if p["GANADOR_REAL"]:
+                    ganadores[str(p["GAME_ID"])] = p["GANADOR_REAL"]
 
-            for idx, r in df_log[df_log["GANADOR_REAL"].isna()].iterrows():
-                if str(r["GAME_ID"]) in ganadores:
-                    real = ganadores[str(r["GAME_ID"])]
-                    df_log.at[idx, "GANADOR_REAL"] = real
-                    df_log.at[idx, "ACERTO"] = int(r["PICK_IA"] == real)
-            df_log.to_csv(ARCHIVO_LOG, index=False)
-            st.success("Bitácora actualizada.")
+        actualizados = 0
+        for _, r in df_log[df_log["GANADOR_REAL"].isna()].iterrows():
+            gid = str(r["GAME_ID"])
+            if gid in ganadores:
+                real = ganadores[gid]
+                actualizar_resultado_db(gid, real, int(r["PICK_IA"] == real))
+                actualizados += 1
+        st.success(f"Bitácora actualizada ({actualizados} partidos calificados).")
 
-    if os.path.exists(ARCHIVO_LOG):
-        df_log = pd.read_csv(ARCHIVO_LOG, dtype={"GAME_ID": str})
+    df_log = leer_historial_db()
+    if not df_log.empty:
         comp = df_log.dropna(subset=["ACERTO"])
         c1, c2, c3 = st.columns(3)
         c1.metric("Partidos registrados", len(df_log))
         c2.metric("Partidos evaluados", len(comp))
         c3.metric("Efectividad real IA", f"{comp['ACERTO'].mean():.1%}" if len(comp) > 0 else "Pendiente")
 
-        df_log_vista = preparar_vista_bonita(df_log.iloc[::-1])
-        st.dataframe(df_log_vista, column_config=CONFIG_PORCENTAJES, use_container_width=True, hide_index=True)
+        df_log_vista = preparar_vista_bonita(df_log)
+        st.dataframe(
+            df_log_vista[["FECHA", "VISITANTE", "LOCAL", "PROB_VIS", "PROB_LOCAL", "PICK_IA", "CONFIANZA", "GANADOR_REAL", "ACERTO"]],
+            column_config=CONFIG_PORCENTAJES,
+            use_container_width=True,
+            hide_index=True
+        )
     else:
-        st.info("Aún no has guardado pronósticos en la pestaña 'Jornada de Hoy'.")
+        st.info("Aún no has guardado pronósticos en Neon.")
 
 with tab3:
     if st.checkbox("Activar simulador de duelos"):
