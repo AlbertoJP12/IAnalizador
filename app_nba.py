@@ -1,0 +1,245 @@
+import os
+import time
+import joblib
+import requests
+import pandas as pd
+import streamlit as st
+from datetime import datetime
+from nba_api.stats.endpoints import leaguegamelog, playergamelogs, scoreboardv2
+
+st.set_page_config(page_title="NBA Predictor IA v3", page_icon="🏀", layout="wide")
+
+ARCHIVO_MODELO = "modelo_nba_v3.pkl"
+ARCHIVO_LOG = "historial_pronosticos.csv"
+MAPA_ESPN = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
+
+CONFIG_PORCENTAJES = {
+    "PROB_VIS": st.column_config.NumberColumn("Prob. Vis", format="%.1f%%"),
+    "PROB_LOCAL": st.column_config.NumberColumn("Prob. Loc", format="%.1f%%"),
+    "CONFIANZA": st.column_config.NumberColumn("Confianza", format="%.1f%%"),
+}
+
+def preparar_vista_porcentajes(df: pd.DataFrame) -> pd.DataFrame:
+    df_vista = df.copy()
+    for col in ["PROB_VIS", "PROB_LOCAL", "CONFIANZA"]:
+        if col in df_vista.columns:
+            df_vista[col] = df_vista[col] * 100
+    return df_vista
+
+@st.cache_resource
+def cargar_modelo():
+    return joblib.load(ARCHIVO_MODELO)
+
+def obtener_bajas_espn(incluir_doubtful=True):
+    url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    datos = resp.json()
+    estados = {"Out", "Doubtful"} if incluir_doubtful else {"Out"}
+    bajas = {}
+    for eq in datos.get("injuries", []):
+        les = eq.get("injuries", [])
+        if not les:
+            continue
+        abrev = les[0].get("athlete", {}).get("team", {}).get("abbreviation")
+        if not abrev:
+            continue
+        abrev_nba = MAPA_ESPN.get(abrev, abrev)
+        nombres = [i["athlete"]["displayName"] for i in les if i.get("status") in estados and i.get("athlete")]
+        if nombres:
+            bajas[abrev_nba] = nombres
+    return bajas
+
+@st.cache_data(ttl=3600)
+def cargar_datos_temporada():
+    log_eq = leaguegamelog.LeagueGameLog(season="2026-27", season_type_all_star="Regular Season").get_data_frames()[0]
+    time.sleep(1.2)
+    log_jug = playergamelogs.PlayerGameLogs(season_nullable="2026-27", season_type_nullable="Regular Season").get_data_frames()[0]
+
+    log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"])
+    log_eq["GANO"] = (log_eq["WL"] == "W").astype(int)
+    log_eq["POSESIONES"] = log_eq["FGA"] + 0.44 * log_eq["FTA"] - log_eq["OREB"] + log_eq["TOV"]
+    log_eq["OFF_RTG"] = 100 * (log_eq["PTS"] / log_eq["POSESIONES"])
+    log_eq["TS_PCT"] = log_eq["PTS"] / (2 * (log_eq["FGA"] + 0.44 * log_eq["FTA"]))
+
+    rivales = log_eq[["GAME_ID", "TEAM_ID", "OFF_RTG"]].rename(columns={"TEAM_ID": "RIVAL_ID", "OFF_RTG": "DEF_RTG"})
+    df_eq = pd.merge(log_eq, rivales, on="GAME_ID")
+    df_eq = df_eq[df_eq["TEAM_ID"] != df_eq["RIVAL_ID"]].copy()
+    df_eq["NET_RTG"] = df_eq["OFF_RTG"] - df_eq["DEF_RTG"]
+    df_eq = df_eq.sort_values(["TEAM_ID", "GAME_DATE"]).reset_index(drop=True)
+
+    metricas = ["OFF_RTG", "DEF_RTG", "NET_RTG", "TS_PCT", "REB", "TOV", "PLUS_MINUS", "GANO"]
+    prom_5 = df_eq.groupby("TEAM_ABBREVIATION").tail(5).groupby("TEAM_ABBREVIATION")[metricas].mean().add_suffix("_5")
+    prom_15 = df_eq.groupby("TEAM_ABBREVIATION").tail(15).groupby("TEAM_ABBREVIATION")[metricas].mean().add_suffix("_15")
+    stats_eq = pd.concat([prom_5, prom_15], axis=1)
+    ultima_fecha = df_eq.groupby("TEAM_ABBREVIATION")["GAME_DATE"].max()
+    id_a_abrev = dict(zip(log_eq["TEAM_ID"], log_eq["TEAM_ABBREVIATION"]))
+
+    log_jug["GAME_DATE"] = pd.to_datetime(log_jug["GAME_DATE"])
+    log_jug = log_jug.sort_values(["PLAYER_ID", "GAME_DATE"]).reset_index(drop=True)
+    log_jug["GMSC"] = (
+        log_jug["PTS"] + 0.4 * log_jug["FGM"] - 0.7 * log_jug["FGA"]
+        - 0.4 * (log_jug["FTA"] - log_jug["FTM"]) + 0.7 * log_jug["OREB"]
+        + 0.3 * log_jug["DREB"] + log_jug["STL"] + 0.7 * log_jug["AST"]
+        + 0.7 * log_jug["BLK"] - 0.4 * log_jug["PF"] - log_jug["TOV"]
+    )
+    gmsc_jug = log_jug.groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"]).tail(15).groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"])["GMSC"].mean()
+    fuerza_hab = gmsc_jug.groupby("TEAM_ABBREVIATION").apply(lambda s: s.nlargest(9).sum())
+
+    return stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, id_a_abrev
+
+def calcular_probabilidad(paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, loc, vis, bajas_loc, bajas_vis, fecha_str):
+    modelo, features = paquete["modelo"], paquete["features"]
+    fecha_dt = pd.to_datetime(fecha_str)
+
+    def perdida(eq, lista):
+        total = 0.0
+        plantilla = gmsc_jug.loc[eq]
+        for nom in lista:
+            apellido = nom.split()[-1]
+            coinc = plantilla[plantilla.index.str.contains(apellido, case=False, na=False)]
+            if not coinc.empty:
+                total += coinc.iloc[0]
+        return total
+
+    imp_loc = perdida(loc, bajas_loc)
+    imp_vis = perdida(vis, bajas_vis)
+    f_loc = fuerza_hab.loc[loc] - imp_loc
+    f_vis = fuerza_hab.loc[vis] - imp_vis
+
+    s_loc, s_vis = stats_eq.loc[loc], stats_eq.loc[vis]
+    desc_loc = min((fecha_dt - ultima_fecha.loc[loc]).days, 7)
+    desc_vis = min((fecha_dt - ultima_fecha.loc[vis]).days, 7)
+
+    fila = {
+        "DIAS_DESCANSO_LOC": desc_loc, "ES_B2B_LOC": int(desc_loc == 1),
+        "FUERZA_ACTIVA_LOC": f_loc, "IMPACTO_BAJAS_LOC": imp_loc,
+        "DIAS_DESCANSO_VIS": desc_vis, "ES_B2B_VIS": int(desc_vis == 1),
+        "FUERZA_ACTIVA_VIS": f_vis, "IMPACTO_BAJAS_VIS": imp_vis,
+        **{f"{k}_LOC": v for k, v in s_loc.items()},
+        **{f"{k}_VIS": v for k, v in s_vis.items()},
+        "DIF_NET_RTG_15": s_loc["NET_RTG_15"] - s_vis["NET_RTG_15"],
+        "DIF_NET_RTG_5": s_loc["NET_RTG_5"] - s_vis["NET_RTG_5"],
+        "DIF_WIN_15": s_loc["GANO_15"] - s_vis["GANO_15"],
+        "DIF_DESCANSO": desc_loc - desc_vis,
+        "DIF_FUERZA_ACTIVA": f_loc - f_vis,
+        "DIF_IMPACTO_BAJAS": imp_vis - imp_loc
+    }
+    prob_loc = modelo.predict_proba(pd.DataFrame([fila])[features])[0][1]
+    return prob_loc, desc_loc, desc_vis
+
+# --- INTERFAZ VISUAL ---
+st.title("🏀 Analizador Predictivo NBA — Modelo v3")
+paquete = cargar_modelo()
+
+tab1, tab2, tab3 = st.tabs(["📅 Jornada de Hoy", "📊 Bitácora y Aciertos", "🧪 Simulador de Duelos"])
+
+with tab1:
+    hoy = datetime.now().strftime("%Y-%m-%d")
+    incluir_doubtful = st.checkbox("Incluir jugadores 'Doubtful' como baja", value=True)
+
+    if st.button("🚀 Analizar partidos de hoy y guardar en bitácora", type="primary"):
+        with st.spinner("Descargando estadísticas de la NBA y reporte de lesiones de ESPN..."):
+            stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, id_a_abrev = cargar_datos_temporada()
+            bajas_espn = obtener_bajas_espn(incluir_doubtful)
+            juegos = scoreboardv2.ScoreboardV2(game_date=hoy).get_data_frames()[0].drop_duplicates(subset=["GAME_ID"])
+
+            resultados = []
+            for _, j in juegos.iterrows():
+                loc = id_a_abrev.get(j["HOME_TEAM_ID"])
+                vis = id_a_abrev.get(j["VISITOR_TEAM_ID"])
+                if not (loc and vis):
+                    continue
+
+                b_loc = bajas_espn.get(loc, [])
+                b_vis = bajas_espn.get(vis, [])
+                prob_loc, _, _ = calcular_probabilidad(
+                    paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, loc, vis, b_loc, b_vis, hoy
+                )
+                prob_vis = 1 - prob_loc
+                pick = loc if prob_loc >= 0.5 else vis
+                conf = max(prob_loc, prob_vis)
+
+                resultados.append({
+                    "FECHA": hoy, "GAME_ID": str(j["GAME_ID"]).zfill(10),
+                    "LOCAL": loc, "VISITANTE": vis,
+                    "PROB_LOCAL": round(prob_loc, 4), "PROB_VIS": round(prob_vis, 4),
+                    "PICK_IA": pick, "CONFIANZA": round(conf, 4),
+                    "BAJAS_LOC": ", ".join(b_loc) if b_loc else "Ninguna",
+                    "BAJAS_VIS": ", ".join(b_vis) if b_vis else "Ninguna",
+                    "GANADOR_REAL": None, "ACERTO": None
+                })
+
+            if resultados:
+                df_hoy = pd.DataFrame(resultados)
+                df_vista = preparar_vista_porcentajes(df_hoy)
+                st.dataframe(
+                    df_vista[["VISITANTE", "LOCAL", "PROB_VIS", "PROB_LOCAL", "PICK_IA", "CONFIANZA", "BAJAS_VIS", "BAJAS_LOC"]],
+                    column_config=CONFIG_PORCENTAJES,
+                    use_container_width=True,
+                    hide_index=True
+                )
+                if os.path.exists(ARCHIVO_LOG):
+                    df_ant = pd.read_csv(ARCHIVO_LOG, dtype={"GAME_ID": str})
+                    df_ant = df_ant[df_ant["FECHA"] != hoy]
+                    df_guardado = pd.concat([df_ant, df_hoy], ignore_index=True)
+                else:
+                    df_guardado = df_hoy
+                df_guardado.to_csv(ARCHIVO_LOG, index=False)
+                st.success(f"✅ {len(df_hoy)} pronósticos guardados en {ARCHIVO_LOG}")
+            else:
+                st.warning("No hay partidos programados para hoy.")
+
+with tab2:
+    if st.button("🔄 Verificar resultados oficiales"):
+        if os.path.exists(ARCHIVO_LOG):
+            df_log = pd.read_csv(ARCHIVO_LOG, dtype={"GAME_ID": str})
+            df_log["GAME_ID"] = df_log["GAME_ID"].str.zfill(10)
+            log_of = leaguegamelog.LeagueGameLog(season="2026-27", season_type_all_star="Regular Season").get_data_frames()[0]
+            log_of["GAME_ID"] = log_of["GAME_ID"].astype(str).str.zfill(10)
+            ganadores = dict(zip(log_of[log_of["WL"] == "W"]["GAME_ID"], log_of[log_of["WL"] == "W"]["TEAM_ABBREVIATION"]))
+
+            for idx, r in df_log[df_log["GANADOR_REAL"].isna()].iterrows():
+                if r["GAME_ID"] in ganadores:
+                    real = ganadores[r["GAME_ID"]]
+                    df_log.at[idx, "GANADOR_REAL"] = real
+                    df_log.at[idx, "ACERTO"] = int(r["PICK_IA"] == real)
+            df_log.to_csv(ARCHIVO_LOG, index=False)
+            st.success("Bitácora actualizada.")
+
+    if os.path.exists(ARCHIVO_LOG):
+        df_log = pd.read_csv(ARCHIVO_LOG, dtype={"GAME_ID": str})
+        comp = df_log.dropna(subset=["ACERTO"])
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Partidos registrados", len(df_log))
+        c2.metric("Partidos evaluados", len(comp))
+        c3.metric("Efectividad real IA", f"{comp['ACERTO'].mean():.1%}" if len(comp) > 0 else "Pendiente")
+
+        df_log_vista = preparar_vista_porcentajes(df_log.iloc[::-1])
+        st.dataframe(
+            df_log_vista,
+            column_config=CONFIG_PORCENTAJES,
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.info("Aún no has guardado pronósticos en la pestaña 'Jornada de Hoy'.")
+
+with tab3:
+    stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, _ = cargar_datos_temporada()
+    equipos = sorted(stats_eq.index.tolist())
+    col1, col2 = st.columns(2)
+    with col1:
+        eq_loc = st.selectbox("Equipo Local", equipos, index=equipos.index("BOS") if "BOS" in equipos else 0)
+        bajas_sim_loc = st.multiselect(f"Bajas en {eq_loc}", gmsc_jug.loc[eq_loc].index.tolist())
+    with col2:
+        eq_vis = st.selectbox("Equipo Visitante", equipos, index=equipos.index("LAL") if "LAL" in equipos else 1)
+        bajas_sim_vis = st.multiselect(f"Bajas en {eq_vis}", gmsc_jug.loc[eq_vis].index.tolist())
+
+    if eq_loc != eq_vis:
+        p_loc, _, _ = calcular_probabilidad(
+            paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab,
+            eq_loc, eq_vis, bajas_sim_loc, bajas_sim_vis, datetime.now().strftime("%Y-%m-%d")
+        )
+        st.subheader(f"Resultado estimado: {eq_loc} {p_loc:.1%} — {1 - p_loc:.1%} {eq_vis}")
+        st.progress(float(p_loc))
