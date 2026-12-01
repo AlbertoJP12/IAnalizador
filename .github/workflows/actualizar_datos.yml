@@ -2,12 +2,22 @@ name: Actualizar datos NBA diariamente
 
 on:
   schedule:
-    - cron: '0 12 * * *'
+    - cron: '0 12 * * *'   # 12:00 UTC = 6:00 a.m. en Ciudad de México (ya terminaron los juegos de la noche)
   workflow_dispatch:
+
+# Sin este permiso, el "git push" falla con 403 si el token del repo es de solo lectura
+permissions:
+  contents: write
+
+# Evita que dos corridas (p. ej. una manual y la programada) se pisen al hacer push
+concurrency:
+  group: actualizar-datos
+  cancel-in-progress: false
 
 jobs:
   actualizar-csv:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Descargar repositorio
@@ -19,14 +29,17 @@ jobs:
           python-version: '3.11'
 
       - name: Instalar dependencias necesarias
-        run: pip install pandas requests
+        run: pip install pandas numpy requests
 
       - name: Ejecutar script de descarga desde ESPN
         run: python actualizar_nube.py
 
+      # if: always() -> si un partido falló, igual se suben los que sí se descargaron
+      # (el paso anterior queda en rojo y GitHub te avisa por correo).
       - name: Subir CSVs actualizados a GitHub
+        if: always()
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action Bot"
           git add cache_equipos.csv cache_jugadores.csv
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualización automática de estadísticas NBA" && git push)
+          git diff --staged --quiet || (git commit -m "Actualización automática de estadísticas NBA" && git push)
