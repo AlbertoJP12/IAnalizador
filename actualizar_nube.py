@@ -1,204 +1,221 @@
+"""Descarga desde ESPN los juegos terminados y actualiza cache_equipos.csv y cache_jugadores.csv.
+
+Pensado para correr a diario en GitHub Actions (ver .github/workflows/actualizar_datos.yml),
+pero también funciona en local:  python actualizar_nube.py
+"""
+import sys
 import time
-import requests
+from datetime import date, datetime, timedelta, timezone
+
+import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
 
-MAPA_ESPN = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
+from nba_utils import (TEAM_IDS, URL_ESPN, get_json, limpiar_equipos, limpiar_jugadores,
+                       norm_abrev)
 
-def norm_abrev(abrev: str) -> str:
-    return MAPA_ESPN.get(abrev, abrev)
+RUTA_EQ, RUTA_JUG = "cache_equipos.csv", "cache_jugadores.csv"
+DIAS_REVISION = 3        # cada corrida revisa los últimos 3 días: un partido que falló ayer se recupera hoy
+DIAS_BACKFILL_Q = 30     # fechas recientes a las que se les rellenan los puntos por cuarto
+PAUSA = 0.25             # segundos entre llamadas, para ser amable con ESPN
+COLS_Q = ["Q1", "Q2", "Q3", "Q4"]
 
-def parse_split(val: str):
+_scoreboards = {}
+
+
+def a_int(valor, defecto=0) -> int:
+    try:
+        return int(float(valor))
+    except (TypeError, ValueError):
+        return defecto
+
+
+def parse_split(val):
+    """'7-15' -> (7, 15)"""
     try:
         a, b = str(val).split("-")
         return int(a), int(b)
     except Exception:
         return 0, 0
 
-def obtener_cuartos_fecha(fecha_dt: datetime) -> dict:
-    """Devuelve {(FECHA, TEAM_ABBR): (Q1, Q2, Q3, Q4)} desde el marcador de ESPN."""
-    fecha_str = fecha_dt.strftime("%Y%m%d")
-    fecha_iso = fecha_dt.strftime("%Y-%m-%d")
-    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={fecha_str}"
-    sb = requests.get(url, timeout=15).json()
-    mapa_q = {}
-    for ev in sb.get("events", []):
-        comp = ev.get("competitions", [{}])[0]
-        if not comp.get("status", {}).get("type", {}).get("completed", False):
+
+def parse_minutos(valor) -> float:
+    """'31' -> 31.0 ; '31:25' -> 31.42"""
+    texto = str(valor)
+    if ":" in texto:
+        m, s = texto.split(":")[:2]
+        return a_int(m) + a_int(s) / 60
+    return float(a_int(texto))
+
+
+def scoreboard(fecha_iso: str) -> dict:
+    """Marcador de ESPN para un día (una sola llamada por fecha, con memoria)."""
+    if fecha_iso not in _scoreboards:
+        _scoreboards[fecha_iso] = get_json(
+            f"{URL_ESPN}/scoreboard?dates={fecha_iso.replace('-', '')}")
+    return _scoreboards[fecha_iso]
+
+
+def juego_terminado(ev: dict) -> bool:
+    comp = ev.get("competitions", [{}])[0]
+    return bool(comp.get("status", {}).get("type", {}).get("completed", False))
+
+
+def cuartos_de(fecha_iso: str) -> dict:
+    """{(fecha, EQUIPO): (Q1, Q2, Q3, Q4)} de los juegos terminados ese día."""
+    mapa = {}
+    for ev in scoreboard(fecha_iso).get("events", []):
+        if not juego_terminado(ev):
             continue
-        for c in comp.get("competitors", []):
-            ab = norm_abrev(c["team"]["abbreviation"])
+        for c in ev["competitions"][0].get("competitors", []):
             ls = c.get("linescores", [])
             if len(ls) >= 4:
-                mapa_q[(fecha_iso, ab)] = (
-                    int(float(ls[0]["value"])),
-                    int(float(ls[1]["value"])),
-                    int(float(ls[2]["value"])),
-                    int(float(ls[3]["value"])),
-                )
-    return mapa_q
+                mapa[(fecha_iso, norm_abrev(c["team"]["abbreviation"]))] = tuple(a_int(ls[i]["value"]) for i in range(4))
+    return mapa
 
-def descargar_partidos_espn_fecha(fecha_dt: datetime):
-    fecha_str = fecha_dt.strftime("%Y%m%d")
-    fecha_iso = fecha_dt.strftime("%Y-%m-%d")
-    url_sb = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={fecha_str}"
-    sb = requests.get(url_sb, timeout=15).json()
 
-    nuevos_eq, nuevos_jug = [], []
+def procesar_juego(ev: dict, fecha_iso: str):
+    """Convierte un juego de ESPN en filas de equipos y jugadores. Lanza ValueError si está incompleto."""
+    comp = ev["competitions"][0]
+    game_id = str(ev["id"])
+    competidores = comp.get("competitors", [])
+    if len(competidores) != 2:
+        raise ValueError("el juego no tiene 2 equipos")
 
-    for ev in sb.get("events", []):
-        comp = ev.get("competitions", [{}])[0]
-        if not comp.get("status", {}).get("type", {}).get("completed", False):
+    marcador = {}
+    for c in competidores:
+        ab = norm_abrev(c["team"]["abbreviation"])
+        ls = c.get("linescores", [])
+        marcador[ab] = {
+            "PTS": a_int(c.get("score")), "WL": "W" if c.get("winner") else "L",
+            **{q: (a_int(ls[i]["value"]) if len(ls) > i else np.nan) for i, q in enumerate(COLS_Q)},
+        }
+    (e1, m1), (e2, m2) = marcador.items()
+    if m1["PTS"] <= 0 or m2["PTS"] <= 0:
+        raise ValueError("marcador en 0")
+    m1["PLUS_MINUS"], m2["PLUS_MINUS"] = m1["PTS"] - m2["PTS"], m2["PTS"] - m1["PTS"]
+
+    box = get_json(f"{URL_ESPN}/summary?event={game_id}").get("boxscore", {})
+    filas_eq, filas_jug = [], []
+
+    for t in box.get("teams", []):
+        ab = norm_abrev(t["team"]["abbreviation"])
+        if ab not in marcador:
             continue
+        stats = {s["name"]: s["displayValue"] for s in t.get("statistics", [])}
+        _, fga = parse_split(stats.get("fieldGoalsMade-fieldGoalsAttempted", "0-0"))
+        _, fta = parse_split(stats.get("freeThrowsMade-freeThrowsAttempted", "0-0"))
+        filas_eq.append({
+            "GAME_ID": game_id, "TEAM_ID": TEAM_IDS.get(ab, a_int(t["team"].get("id"))),
+            "TEAM_ABBREVIATION": ab, "GAME_DATE": fecha_iso, **marcador[ab],
+            "FGA": fga, "FTA": fta, "OREB": a_int(stats.get("offensiveRebounds")),
+            "REB": a_int(stats.get("totalRebounds")), "TOV": a_int(stats.get("turnovers")),
+        })
+    if len(filas_eq) != 2:
+        raise ValueError("boxscore de equipos incompleto")
 
-        game_id = str(ev["id"])
-        competitors = comp.get("competitors", [])
-        if len(competitors) < 2:
+    for p_team in box.get("players", []):
+        ab = norm_abrev(p_team["team"]["abbreviation"])
+        bloque = (p_team.get("statistics") or [{}])[0]
+        cols = bloque.get("names", [])
+        if not cols:
             continue
-
-        info_marcador = {}
-        for c in competitors:
-            ab = norm_abrev(c["team"]["abbreviation"])
-            ls = c.get("linescores", [])
-            q_vals = [int(float(ls[i]["value"])) if len(ls) > i else None for i in range(4)]
-            info_marcador[ab] = {
-                "TEAM_ID": int(c["team"]["id"]),
-                "PTS": int(c.get("score", 0)),
-                "WL": "W" if c.get("winner") else "L",
-                "Q1": q_vals[0], "Q2": q_vals[1], "Q3": q_vals[2], "Q4": q_vals[3],
-            }
-
-        equipos_ab = list(info_marcador.keys())
-        if len(equipos_ab) == 2:
-            e1, e2 = equipos_ab[0], equipos_ab[1]
-            info_marcador[e1]["PLUS_MINUS"] = info_marcador[e1]["PTS"] - info_marcador[e2]["PTS"]
-            info_marcador[e2]["PLUS_MINUS"] = info_marcador[e2]["PTS"] - info_marcador[e1]["PTS"]
-
-        url_sum = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={game_id}"
-        summary = requests.get(url_sum, timeout=15).json()
-        box = summary.get("boxscore", {})
-
-        for t in box.get("teams", []):
-            ab = norm_abrev(t["team"]["abbreviation"])
-            if ab not in info_marcador:
+        for ath in bloque.get("athletes", []):
+            if ath.get("didNotPlay", False) or not ath.get("stats"):
                 continue
-            stats_dict = {s["name"]: s["displayValue"] for s in t.get("statistics", [])}
-            _, fga = parse_split(stats_dict.get("fieldGoalsMade-fieldGoalsAttempted", "0-0"))
-            _, fta = parse_split(stats_dict.get("freeThrowsMade-freeThrowsAttempted", "0-0"))
-            oreb = int(float(stats_dict.get("offensiveRebounds", 0)))
-            reb = int(float(stats_dict.get("totalRebounds", 0)))
-            tov = int(float(stats_dict.get("turnovers", 0)))
-
-            nuevos_eq.append({
-                "GAME_ID": game_id, "TEAM_ID": info_marcador[ab]["TEAM_ID"],
-                "TEAM_ABBREVIATION": ab, "GAME_DATE": fecha_iso,
-                "WL": info_marcador[ab]["WL"], "PTS": info_marcador[ab]["PTS"],
-                "Q1": info_marcador[ab]["Q1"], "Q2": info_marcador[ab]["Q2"],
-                "Q3": info_marcador[ab]["Q3"], "Q4": info_marcador[ab]["Q4"],
-                "FGA": fga, "FTA": fta, "OREB": oreb, "REB": reb, "TOV": tov,
-                "PLUS_MINUS": info_marcador[ab]["PLUS_MINUS"],
+            v = dict(zip(cols, ath["stats"]))
+            fgm, fga = parse_split(v.get("FG", "0-0"))
+            fg3m, fg3a = parse_split(v.get("3PT", "0-0"))
+            ftm, fta = parse_split(v.get("FT", "0-0"))
+            filas_jug.append({
+                "GAME_ID": game_id, "PLAYER_ID": a_int(ath["athlete"]["id"]),
+                "PLAYER_NAME": ath["athlete"]["displayName"], "TEAM_ID": TEAM_IDS.get(ab),
+                "TEAM_ABBREVIATION": ab, "GAME_DATE": fecha_iso, "MIN": parse_minutos(v.get("MIN", "0")),
+                "PTS": a_int(v.get("PTS")), "FGM": fgm, "FGA": fga, "FG3M": fg3m, "FG3A": fg3a,
+                "FTM": ftm, "FTA": fta, "OREB": a_int(v.get("OREB")), "DREB": a_int(v.get("DREB")),
+                "REB": a_int(v.get("REB")), "STL": a_int(v.get("STL")), "AST": a_int(v.get("AST")),
+                "BLK": a_int(v.get("BLK")), "PF": a_int(v.get("PF")), "TOV": a_int(v.get("TO")),
             })
+    if not filas_jug:
+        raise ValueError("boxscore de jugadores vacío")
+    return filas_eq, filas_jug
 
-        for p_team in box.get("players", []):
-            ab = norm_abrev(p_team["team"]["abbreviation"])
-            stat_block = p_team.get("statistics", [{}])[0]
-            cols = stat_block.get("names", [])
-            if not cols:
+
+def rellenar_cuartos(df_eq: pd.DataFrame) -> pd.DataFrame:
+    """Completa Q1-Q4 en filas que no los tienen (p. ej. las que vinieron de NBA.com)."""
+    faltan = df_eq[df_eq["Q1"].isna()]
+    if faltan.empty:
+        return df_eq
+    fechas = sorted(faltan["GAME_DATE"].unique())[-DIAS_BACKFILL_Q:]
+    mapa = {}
+    for f in fechas:
+        try:
+            mapa.update(cuartos_de(f))
+        except Exception as e:
+            print(f"  aviso: no se pudieron leer cuartos de {f}: {e}")
+        time.sleep(PAUSA / 2)
+    for idx, r in faltan.iterrows():
+        q = mapa.get((r["GAME_DATE"], r["TEAM_ABBREVIATION"]))
+        if q:
+            df_eq.loc[idx, COLS_Q] = q
+    return df_eq
+
+
+def main() -> int:
+    # limpiar_* también repara cualquier mezcla previa de IDs/nombres entre NBA.com y ESPN
+    df_eq = limpiar_equipos(pd.read_csv(RUTA_EQ, float_precision="round_trip"))
+    df_jug = limpiar_jugadores(pd.read_csv(RUTA_JUG, float_precision="round_trip"))  # round_trip: evita diffs de ruido decimal en git
+    for q in COLS_Q:
+        if q not in df_eq.columns:
+            df_eq[q] = np.nan
+
+    # Clave de juego = (fecha, equipo). Antes era GAME_ID, pero NBA.com y ESPN usan IDs distintos
+    # para el mismo partido y se duplicaban los juegos del día en que cambiaba la fuente.
+    conocidos = set(zip(df_eq["GAME_DATE"], df_eq["TEAM_ABBREVIATION"]))
+    ultima = pd.to_datetime(df_eq["GAME_DATE"]).max().date()
+    hoy = datetime.now(timezone.utc).date()
+    cursor = ultima - timedelta(days=DIAS_REVISION - 1)
+
+    nuevos_eq, nuevos_jug, errores = [], [], []
+    while cursor <= hoy:
+        fecha_iso = cursor.isoformat()
+        try:
+            eventos = scoreboard(fecha_iso).get("events", [])
+        except Exception as e:
+            errores.append(f"{fecha_iso}: {e}")
+            cursor += timedelta(days=1)
+            continue
+        for ev in eventos:
+            if not juego_terminado(ev):
                 continue
+            abrevs = [norm_abrev(c["team"]["abbreviation"]) for c in ev["competitions"][0].get("competitors", [])]
+            if abrevs and all((fecha_iso, ab) in conocidos for ab in abrevs):
+                continue  # ya lo tenemos: no vale la pena gastar otra llamada
+            try:
+                filas_eq, filas_jug = procesar_juego(ev, fecha_iso)
+            except Exception as e:  # un partido malo no debe tumbar toda la corrida
+                errores.append(f"{fecha_iso} juego {ev.get('id')}: {e}")
+                continue
+            nuevos_eq += filas_eq
+            nuevos_jug += filas_jug
+            conocidos.update((fecha_iso, ab) for ab in abrevs)
+            time.sleep(PAUSA)
+        cursor += timedelta(days=1)
 
-            for ath in stat_block.get("athletes", []):
-                if ath.get("didNotPlay", False) or not ath.get("stats"):
-                    continue
-                vals = dict(zip(cols, ath["stats"]))
-                fgm, fga = parse_split(vals.get("FG", "0-0"))
-                fg3m, fg3a = parse_split(vals.get("3PT", "0-0"))
-                ftm, fta = parse_split(vals.get("FT", "0-0"))
-                min_str = str(vals.get("MIN", "0")).split(":")[0]
+    if nuevos_eq:
+        df_eq = pd.concat([df_eq, pd.DataFrame(nuevos_eq)], ignore_index=True)
+        df_jug = pd.concat([df_jug, pd.DataFrame(nuevos_jug)], ignore_index=True)
+    df_eq = rellenar_cuartos(limpiar_equipos(df_eq))
+    df_jug = limpiar_jugadores(df_jug)
 
-                nuevos_jug.append({
-                    "GAME_ID": game_id,
-                    "PLAYER_ID": int(ath["athlete"]["id"]),
-                    "PLAYER_NAME": ath["athlete"]["displayName"],
-                    "TEAM_ABBREVIATION": ab,
-                    "GAME_DATE": fecha_iso,
-                    "MIN": float(min_str) if min_str.isdigit() else 0.0,
-                    "PTS": int(float(vals.get("PTS", 0))),
-                    "FGM": fgm, "FGA": fga,
-                    "FG3M": fg3m, "FG3A": fg3a,
-                    "FTM": ftm, "FTA": fta,
-                    "OREB": int(float(vals.get("OREB", 0))),
-                    "DREB": int(float(vals.get("DREB", 0))),
-                    "REB": int(float(vals.get("REB", 0))),
-                    "STL": int(float(vals.get("STL", 0))),
-                    "AST": int(float(vals.get("AST", 0))),
-                    "BLK": int(float(vals.get("BLK", 0))),
-                    "PF": int(float(vals.get("PF", 0))),
-                    "TOV": int(float(vals.get("TO", 0))),
-                })
+    df_eq.to_csv(RUTA_EQ, index=False)
+    df_jug.to_csv(RUTA_JUG, index=False)
 
-        time.sleep(0.25)
+    print(f"Juegos nuevos: {len(nuevos_eq) // 2} | filas de jugadores nuevas: {len(nuevos_jug)} "
+          f"| último juego en el CSV: {df_eq['GAME_DATE'].max()}")
+    for e in errores:
+        print(f"ERROR: {e}", file=sys.stderr)
+    return 1 if errores else 0   # código 1 => el workflow se marca en rojo y GitHub te avisa
 
-    return nuevos_eq, nuevos_jug
-
-def main():
-    df_eq = pd.read_csv("cache_equipos.csv")
-    df_jug = pd.read_csv("cache_jugadores.csv")
-
-    for col in ["Q1", "Q2", "Q3", "Q4"]:
-        if col not in df_eq.columns:
-            df_eq[col] = None
-    if "MIN" not in df_jug.columns:
-        df_jug["MIN"] = None
-
-    df_eq["GAME_ID"] = df_eq["GAME_ID"].astype(str)
-    df_jug["GAME_ID"] = df_jug["GAME_ID"].astype(str)
-    df_eq["GAME_DATE"] = pd.to_datetime(df_eq["GAME_DATE"], format="mixed").dt.strftime("%Y-%m-%d")
-    df_jug["GAME_DATE"] = pd.to_datetime(df_jug["GAME_DATE"], format="mixed").dt.strftime("%Y-%m-%d")
-
-    ultima_fecha = pd.to_datetime(df_eq["GAME_DATE"]).max().date()
-    hoy = datetime.utcnow().date()
-
-    fecha_cursor = ultima_fecha
-    todos_eq, todos_jug = [], []
-
-    while fecha_cursor <= hoy:
-        eq_dia, jug_dia = descargar_partidos_espn_fecha(datetime.combine(fecha_cursor, datetime.min.time()))
-        todos_eq.extend(eq_dia)
-        todos_jug.extend(jug_dia)
-        fecha_cursor += timedelta(days=1)
-
-    if todos_eq:
-        df_nuevos_eq = pd.DataFrame(todos_eq)
-        df_nuevos_eq = df_nuevos_eq[~df_nuevos_eq["GAME_ID"].isin(set(df_eq["GAME_ID"]))]
-        if not df_nuevos_eq.empty:
-            df_eq = pd.concat([df_eq, df_nuevos_eq], ignore_index=True)
-
-    if todos_jug:
-        df_nuevos_jug = pd.DataFrame(todos_jug)
-        df_nuevos_jug = df_nuevos_jug[~df_nuevos_jug["GAME_ID"].isin(set(df_jug["GAME_ID"]))]
-        if not df_nuevos_jug.empty:
-            df_jug = pd.concat([df_jug, df_nuevos_jug], ignore_index=True)
-
-    # Backfill rápido de Q1-Q4 para filas sin cuartos en los últimos 25 días
-    sin_q = df_eq[df_eq["Q1"].isna()]
-    if not sin_q.empty:
-        fechas_sin_q = sorted(sin_q["GAME_DATE"].unique())[-25:]
-        mapa_q_total = {}
-        for f_str in fechas_sin_q:
-            mapa_q_total.update(obtener_cuartos_fecha(datetime.strptime(f_str, "%Y-%m-%d")))
-            time.sleep(0.15)
-
-        for idx, r in df_eq[df_eq["Q1"].isna()].iterrows():
-            clave = (r["GAME_DATE"], r["TEAM_ABBREVIATION"])
-            if clave in mapa_q_total:
-                q1, q2, q3, q4 = mapa_q_total[clave]
-                df_eq.at[idx, "Q1"] = q1
-                df_eq.at[idx, "Q2"] = q2
-                df_eq.at[idx, "Q3"] = q3
-                df_eq.at[idx, "Q4"] = q4
-
-    df_eq.to_csv("cache_equipos.csv", index=False)
-    df_jug.to_csv("cache_jugadores.csv", index=False)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

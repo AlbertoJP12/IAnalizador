@@ -1,8 +1,12 @@
-streamlit
-pandas
-numpy
-scikit-learn
-joblib
-requests
-nba_api
-psycopg2-binary
+streamlit>=1.40
+pandas>=2.2
+numpy>=1.26
+# Debe coincidir con la versión con la que se guardó modelo_nba_v3.pkl (el .pkl la registra)
+scikit-learn==1.9.1
+joblib>=1.3
+requests>=2.31
+psycopg2-binary>=2.9
+# zoneinfo("America/Mexico_City") necesita esta base de datos en Windows y en imágenes mínimas
+tzdata
+# Opcional, solo si activas NBA_LIVE=1 en los Secrets:
+# nba_api
