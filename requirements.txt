@@ -5,3 +5,4 @@ scikit-learn
 joblib
 requests
 nba_api
+psycopg2-binary
