@@ -90,18 +90,10 @@ def leer_historial_db() -> pd.DataFrame:
     inicializar_tabla()
     query = """
     SELECT
-        fecha AS "FECHA",
-        game_id AS "GAME_ID",
-        local AS "LOCAL",
-        visitante AS "VISITANTE",
-        prob_local AS "PROB_LOCAL",
-        prob_vis AS "PROB_VIS",
-        pick_ia AS "PICK_IA",
-        confianza AS "CONFIANZA",
-        bajas_loc AS "BAJAS_LOC",
-        bajas_vis AS "BAJAS_VIS",
-        ganador_real AS "GANADOR_REAL",
-        acerto AS "ACERTO"
+        fecha AS "FECHA", game_id AS "GAME_ID", local AS "LOCAL", visitante AS "VISITANTE",
+        prob_local AS "PROB_LOCAL", prob_vis AS "PROB_VIS", pick_ia AS "PICK_IA",
+        confianza AS "CONFIANZA", bajas_loc AS "BAJAS_LOC", bajas_vis AS "BAJAS_VIS",
+        ganador_real AS "GANADOR_REAL", acerto AS "ACERTO"
     FROM pronosticos_nba
     ORDER BY fecha DESC, game_id DESC;
     """
@@ -113,11 +105,7 @@ def leer_historial_db() -> pd.DataFrame:
     return pd.DataFrame(filas, columns=cols)
 
 def actualizar_resultado_db(game_id: str, ganador_real: str, acerto: int):
-    sql = """
-    UPDATE pronosticos_nba
-    SET ganador_real = %s, acerto = %s
-    WHERE game_id = %s;
-    """
+    sql = "UPDATE pronosticos_nba SET ganador_real = %s, acerto = %s WHERE game_id = %s;"
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, (ganador_real, int(acerto), str(game_id)))
@@ -207,8 +195,14 @@ def cargar_datos_temporada():
     stats_eq = pd.concat([prom_5, prom_15], axis=1)
     ultima_fecha = df_eq.groupby("TEAM_ABBREVIATION")["GAME_DATE"].max()
 
-    log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"], format="mixed")
+    log_jug["GAME_DATE"] = pd.to_datetime(log_jug["GAME_DATE"], format="mixed")
     log_jug = log_jug.sort_values(["PLAYER_ID", "GAME_DATE"]).reset_index(drop=True)
+
+    if "REB" not in log_jug.columns:
+        log_jug["REB"] = log_jug["OREB"] + log_jug["DREB"]
+    if "FG3M" not in log_jug.columns:
+        log_jug["FG3M"] = 0.0
+
     log_jug["GMSC"] = (
         log_jug["PTS"] + 0.4 * log_jug["FGM"] - 0.7 * log_jug["FGA"]
         - 0.4 * (log_jug["FTA"] - log_jug["FTM"]) + 0.7 * log_jug["OREB"]
@@ -218,7 +212,13 @@ def cargar_datos_temporada():
     gmsc_jug = log_jug.groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"]).tail(15).groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"])["GMSC"].mean()
     fuerza_hab = gmsc_jug.groupby("TEAM_ABBREVIATION").apply(lambda s: s.nlargest(9).sum())
 
-    return stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, origen
+    # Promedios ponderados por jugador (60% últimos 5 juegos + 40% últimos 15 juegos)
+    cols_proj = ["PTS", "REB", "AST", "FG3M", "GMSC"]
+    p5 = log_jug.groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"]).tail(5).groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"])[cols_proj].mean()
+    p15 = log_jug.groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"]).tail(15).groupby(["TEAM_ABBREVIATION", "PLAYER_NAME"])[cols_proj].mean()
+    stats_jug = (0.6 * p5 + 0.4 * p15).reset_index()
+
+    return stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, stats_jug, origen
 
 def calcular_probabilidad(paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, loc, vis, bajas_loc, bajas_vis, fecha_str):
     modelo, features = paquete["modelo"], paquete["features"]
@@ -262,11 +262,53 @@ def calcular_probabilidad(paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab,
     prob_loc = modelo.predict_proba(pd.DataFrame([fila])[features])[0][1]
     return prob_loc, desc_loc, desc_vis
 
+def proyectar_jugadores_partido(stats_eq, fuerza_hab, stats_jug, eq, rival, bajas_eq, es_local: bool):
+    plantilla = stats_jug[stats_jug["TEAM_ABBREVIATION"] == eq].copy()
+    if plantilla.empty:
+        return pd.DataFrame()
+
+    # Filtrar lesionados
+    apellidos_baja = [b.split()[-1].lower() for b in bajas_eq]
+    def esta_lesionado(nombre):
+        nom_low = nombre.lower()
+        return any(ap in nom_low for ap in apellidos_baja)
+
+    gmsc_perdido = plantilla[plantilla["PLAYER_NAME"].apply(esta_lesionado)]["GMSC"].sum()
+    plantilla = plantilla[~plantilla["PLAYER_NAME"].apply(esta_lesionado)].copy()
+
+    # Ajuste por calidad defensiva del rival vs promedio de la liga
+    def_liga = stats_eq["DEF_RTG_15"].mean()
+    def_rival = stats_eq.loc[rival, "DEF_RTG_15"]
+    factor_rival = def_rival / def_liga
+
+    # Ajuste por localía (+1.5% en casa, -1.5% fuera) y redistribución por estrellas ausentes
+    factor_local = 1.015 if es_local else 0.985
+    f_hab = fuerza_hab.loc[eq] if eq in fuerza_hab.index else 100.0
+    factor_uso = 1.0 + min((gmsc_perdido / max(f_hab, 1.0)) * 0.25, 0.10)
+
+    mult_ofensivo = factor_rival * factor_local * factor_uso
+    mult_rebotes = (1.0 + (factor_rival - 1.0) * 0.4) * (1.0 + min((gmsc_perdido / max(f_hab, 1.0)) * 0.15, 0.06))
+
+    plantilla["EQUIPO"] = NOMBRES_EQUIPOS.get(eq, eq)
+    plantilla["PTS_PROY"] = (plantilla["PTS"] * mult_ofensivo).round(1)
+    plantilla["REB_PROY"] = (plantilla["REB"] * mult_rebotes).round(1)
+    plantilla["AST_PROY"] = (plantilla["AST"] * mult_ofensivo).round(1)
+    plantilla["3PM_PROY"] = (plantilla["FG3M"] * mult_ofensivo).round(1)
+
+    return plantilla.sort_values("GMSC", ascending=False).head(8)[
+        ["EQUIPO", "PLAYER_NAME", "PTS_PROY", "REB_PROY", "AST_PROY", "3PM_PROY"]
+    ]
+
 # --- INTERFAZ VISUAL ---
 st.title("🏀 Analizador Predictivo NBA — Modelo v3")
 paquete = cargar_modelo()
 
-tab1, tab2, tab3 = st.tabs(["📅 Jornada de Hoy", "📊 Bitácora y Aciertos", "🧪 Simulador de Duelos"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "📅 Jornada de Hoy",
+    "📊 Bitácora y Aciertos",
+    "🧪 Simulador de Duelos",
+    "🎯 Proyecciones Jugadores"
+])
 
 with tab1:
     fecha_mx = datetime.now(ZoneInfo("America/Mexico_City")).date()
@@ -281,7 +323,7 @@ with tab1:
 
     if st.button("🚀 Analizar partidos y guardar en Neon PostgreSQL", type="primary"):
         with st.spinner("Calculando probabilidades y descargando bajas en vivo..."):
-            stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, origen = cargar_datos_temporada()
+            stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, _, origen = cargar_datos_temporada()
             bajas_espn = obtener_bajas_espn(incluir_doubtful)
             juegos = obtener_cartelera_espn(hoy)
 
@@ -364,7 +406,7 @@ with tab2:
 
 with tab3:
     if st.checkbox("Activar simulador de duelos"):
-        stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, _ = cargar_datos_temporada()
+        stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, _, _ = cargar_datos_temporada()
         equipos = sorted(stats_eq.index.tolist())
         col1, col2 = st.columns(2)
         with col1:
@@ -392,3 +434,42 @@ with tab3:
             nom_vis = NOMBRES_EQUIPOS.get(eq_vis, eq_vis)
             st.subheader(f"Resultado estimado: {nom_loc} {p_loc:.1%} — {1 - p_loc:.1%} {nom_vis}")
             st.progress(float(p_loc))
+
+with tab4:
+    st.subheader("Proyección individual por partido (PTS, REB, AST, Triples)")
+    fecha_proj_mx = datetime.now(ZoneInfo("America/Mexico_City")).date()
+    fecha_proj = st.date_input("Selecciona fecha del partido", value=fecha_proj_mx, key="fecha_proj")
+    juegos_proj = obtener_cartelera_espn(fecha_proj.strftime("%Y-%m-%d"))
+
+    if juegos_proj:
+        opciones_partidos = {
+            f"{NOMBRES_EQUIPOS.get(j['VISITANTE'], j['VISITANTE'])} @ {NOMBRES_EQUIPOS.get(j['LOCAL'], j['LOCAL'])}": j
+            for j in juegos_proj
+        }
+        duelo_sel = st.selectbox("Elige el partido a analizar", list(opciones_partidos.keys()))
+        partido = opciones_partidos[duelo_sel]
+
+        stats_eq, _, _, fuerza_hab, stats_jug, _ = cargar_datos_temporada()
+        bajas_espn = obtener_bajas_espn(incluir_doubtful=True)
+
+        loc, vis = partido["LOCAL"], partido["VISITANTE"]
+        df_vis_proj = proyectar_jugadores_partido(stats_eq, fuerza_hab, stats_jug, vis, loc, bajas_espn.get(vis, []), es_local=False)
+        df_loc_proj = proyectar_jugadores_partido(stats_eq, fuerza_hab, stats_jug, loc, vis, bajas_espn.get(loc, []), es_local=True)
+
+        config_jug = {
+            "PLAYER_NAME": "Jugador",
+            "PTS_PROY": st.column_config.NumberColumn("Puntos (Est.)", format="%.1f"),
+            "REB_PROY": st.column_config.NumberColumn("Rebotes (Est.)", format="%.1f"),
+            "AST_PROY": st.column_config.NumberColumn("Asistencias (Est.)", format="%.1f"),
+            "3PM_PROY": st.column_config.NumberColumn("Triples (Est.)", format="%.1f"),
+        }
+
+        c_vis, c_loc = st.columns(2)
+        with c_vis:
+            st.markdown(f"**{NOMBRES_EQUIPOS.get(vis, vis)} (Visitante)**")
+            st.dataframe(df_vis_proj.drop(columns=["EQUIPO"]), column_config=config_jug, use_container_width=True, hide_index=True)
+        with c_loc:
+            st.markdown(f"**{NOMBRES_EQUIPOS.get(loc, loc)} (Local)**")
+            st.dataframe(df_loc_proj.drop(columns=["EQUIPO"]), column_config=config_jug, use_container_width=True, hide_index=True)
+    else:
+        st.info("No hay partidos programados para la fecha seleccionada.")
