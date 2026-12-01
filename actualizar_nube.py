@@ -15,6 +15,29 @@ def parse_split(val: str):
     except Exception:
         return 0, 0
 
+def obtener_cuartos_fecha(fecha_dt: datetime) -> dict:
+    """Devuelve {(FECHA, TEAM_ABBR): (Q1, Q2, Q3, Q4)} desde el marcador de ESPN."""
+    fecha_str = fecha_dt.strftime("%Y%m%d")
+    fecha_iso = fecha_dt.strftime("%Y-%m-%d")
+    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={fecha_str}"
+    sb = requests.get(url, timeout=15).json()
+    mapa_q = {}
+    for ev in sb.get("events", []):
+        comp = ev.get("competitions", [{}])[0]
+        if not comp.get("status", {}).get("type", {}).get("completed", False):
+            continue
+        for c in comp.get("competitors", []):
+            ab = norm_abrev(c["team"]["abbreviation"])
+            ls = c.get("linescores", [])
+            if len(ls) >= 4:
+                mapa_q[(fecha_iso, ab)] = (
+                    int(float(ls[0]["value"])),
+                    int(float(ls[1]["value"])),
+                    int(float(ls[2]["value"])),
+                    int(float(ls[3]["value"])),
+                )
+    return mapa_q
+
 def descargar_partidos_espn_fecha(fecha_dt: datetime):
     fecha_str = fecha_dt.strftime("%Y%m%d")
     fecha_iso = fecha_dt.strftime("%Y-%m-%d")
@@ -113,7 +136,7 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
                     "TOV": int(float(vals.get("TO", 0))),
                 })
 
-        time.sleep(0.3)
+        time.sleep(0.25)
 
     return nuevos_eq, nuevos_jug
 
@@ -149,14 +172,33 @@ def main():
         df_nuevos_eq = df_nuevos_eq[~df_nuevos_eq["GAME_ID"].isin(set(df_eq["GAME_ID"]))]
         if not df_nuevos_eq.empty:
             df_eq = pd.concat([df_eq, df_nuevos_eq], ignore_index=True)
-            df_eq.to_csv("cache_equipos.csv", index=False)
 
     if todos_jug:
         df_nuevos_jug = pd.DataFrame(todos_jug)
         df_nuevos_jug = df_nuevos_jug[~df_nuevos_jug["GAME_ID"].isin(set(df_jug["GAME_ID"]))]
         if not df_nuevos_jug.empty:
             df_jug = pd.concat([df_jug, df_nuevos_jug], ignore_index=True)
-            df_jug.to_csv("cache_jugadores.csv", index=False)
+
+    # Backfill rápido de Q1-Q4 para filas sin cuartos en los últimos 25 días
+    sin_q = df_eq[df_eq["Q1"].isna()]
+    if not sin_q.empty:
+        fechas_sin_q = sorted(sin_q["GAME_DATE"].unique())[-25:]
+        mapa_q_total = {}
+        for f_str in fechas_sin_q:
+            mapa_q_total.update(obtener_cuartos_fecha(datetime.strptime(f_str, "%Y-%m-%d")))
+            time.sleep(0.15)
+
+        for idx, r in df_eq[df_eq["Q1"].isna()].iterrows():
+            clave = (r["GAME_DATE"], r["TEAM_ABBREVIATION"])
+            if clave in mapa_q_total:
+                q1, q2, q3, q4 = mapa_q_total[clave]
+                df_eq.at[idx, "Q1"] = q1
+                df_eq.at[idx, "Q2"] = q2
+                df_eq.at[idx, "Q3"] = q3
+                df_eq.at[idx, "Q4"] = q4
+
+    df_eq.to_csv("cache_equipos.csv", index=False)
+    df_jug.to_csv("cache_jugadores.csv", index=False)
 
 if __name__ == "__main__":
     main()
