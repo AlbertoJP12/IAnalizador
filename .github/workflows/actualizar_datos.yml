@@ -2,9 +2,7 @@ name: Actualizar datos NBA diariamente
 
 on:
   schedule:
-    # Se ejecuta todos los días a las 12:00 UTC (6:00 AM hora de México)
     - cron: '0 12 * * *'
-  # Permite ejecutarlo manualmente desde GitHub con un clic para probarlo
   workflow_dispatch:
 
 jobs:
@@ -21,9 +19,9 @@ jobs:
           python-version: '3.11'
 
       - name: Instalar dependencias necesarias
-        run: pip install pandas nba_api
+        run: pip install pandas requests
 
-      - name: Ejecutar script de descarga
+      - name: Ejecutar script de descarga desde ESPN
         run: python actualizar_nube.py
 
       - name: Subir CSVs actualizados a GitHub
