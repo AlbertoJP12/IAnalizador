@@ -5,7 +5,7 @@ import requests
 import pandas as pd
 import streamlit as st
 from datetime import datetime
-from nba_api.stats.endpoints import leaguegamelog, playergamelogs, scoreboardv2
+from nba_api.stats.endpoints import leaguegamelog, playergamelogs
 
 st.set_page_config(page_title="NBA Predictor IA v3", page_icon="🏀", layout="wide")
 
@@ -13,17 +13,33 @@ ARCHIVO_MODELO = "modelo_nba_v3.pkl"
 ARCHIVO_LOG = "historial_pronosticos.csv"
 MAPA_ESPN = {"GS": "GSW", "NO": "NOP", "NY": "NYK", "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"}
 
+NOMBRES_EQUIPOS = {
+    "ATL": "Atlanta Hawks", "BOS": "Boston Celtics", "BKN": "Brooklyn Nets",
+    "CHA": "Charlotte Hornets", "CHI": "Chicago Bulls", "CLE": "Cleveland Cavaliers",
+    "DAL": "Dallas Mavericks", "DEN": "Denver Nuggets", "DET": "Detroit Pistons",
+    "GSW": "Golden State Warriors", "HOU": "Houston Rockets", "IND": "Indiana Pacers",
+    "LAC": "LA Clippers", "LAL": "Los Angeles Lakers", "MEM": "Memphis Grizzlies",
+    "MIA": "Miami Heat", "MIL": "Milwaukee Bucks", "MIN": "Minnesota Timberwolves",
+    "NOP": "New Orleans Pelicans", "NYK": "New York Knicks", "OKC": "Oklahoma City Thunder",
+    "ORL": "Orlando Magic", "PHI": "Philadelphia 76ers", "PHX": "Phoenix Suns",
+    "POR": "Portland Trail Blazers", "SAC": "Sacramento Kings", "SAS": "San Antonio Spurs",
+    "TOR": "Toronto Raptors", "UTA": "Utah Jazz", "WAS": "Washington Wizards"
+}
+
 CONFIG_PORCENTAJES = {
-    "PROB_VIS": st.column_config.NumberColumn("Prob. Vis", format="%.1f%%"),
-    "PROB_LOCAL": st.column_config.NumberColumn("Prob. Loc", format="%.1f%%"),
+    "PROB_VIS": st.column_config.NumberColumn("Prob. Visitante", format="%.1f%%"),
+    "PROB_LOCAL": st.column_config.NumberColumn("Prob. Local", format="%.1f%%"),
     "CONFIANZA": st.column_config.NumberColumn("Confianza", format="%.1f%%"),
 }
 
-def preparar_vista_porcentajes(df: pd.DataFrame) -> pd.DataFrame:
+def preparar_vista_bonita(df: pd.DataFrame) -> pd.DataFrame:
     df_vista = df.copy()
     for col in ["PROB_VIS", "PROB_LOCAL", "CONFIANZA"]:
         if col in df_vista.columns:
             df_vista[col] = df_vista[col] * 100
+    for col_eq in ["VISITANTE", "LOCAL", "PICK_IA", "GANADOR_REAL"]:
+        if col_eq in df_vista.columns:
+            df_vista[col_eq] = df_vista[col_eq].map(lambda x: NOMBRES_EQUIPOS.get(x, x) if pd.notna(x) else x)
     return df_vista
 
 @st.cache_resource
@@ -51,7 +67,6 @@ def obtener_bajas_espn(incluir_doubtful=True):
     return bajas
 
 def obtener_cartelera_espn(fecha_str: str):
-    """Obtiene los partidos del día desde ESPN (nunca bloquea servidores en la nube)."""
     fecha_espn = fecha_str.replace("-", "")
     url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={fecha_espn}"
     resp = requests.get(url, timeout=10)
@@ -81,7 +96,7 @@ def cargar_datos_temporada():
             log_jug = pd.read_csv("cache_jugadores.csv")
             origen = "respaldo local (cache CSV)"
         else:
-            raise RuntimeError("NBA.com bloqueó la conexión en la nube y no se encontraron cache_equipos.csv / cache_jugadores.csv.")
+            raise RuntimeError("NBA.com bloqueó la conexión en la nube y no se encontraron los archivos cache CSV.")
 
     log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"])
     log_eq["GANO"] = (log_eq["WL"] == "W").astype(int)
@@ -200,7 +215,7 @@ with tab1:
             if resultados:
                 st.caption(f"Fuente de estadísticas base: {origen} | Lesiones y cartelera: ESPN en vivo")
                 df_hoy = pd.DataFrame(resultados)
-                df_vista = preparar_vista_porcentajes(df_hoy)
+                df_vista = preparar_vista_bonita(df_hoy)
                 st.dataframe(
                     df_vista[["VISITANTE", "LOCAL", "PROB_VIS", "PROB_LOCAL", "PICK_IA", "CONFIANZA", "BAJAS_VIS", "BAJAS_LOC"]],
                     column_config=CONFIG_PORCENTAJES,
@@ -245,7 +260,7 @@ with tab2:
         c2.metric("Partidos evaluados", len(comp))
         c3.metric("Efectividad real IA", f"{comp['ACERTO'].mean():.1%}" if len(comp) > 0 else "Pendiente")
 
-        df_log_vista = preparar_vista_porcentajes(df_log.iloc[::-1])
+        df_log_vista = preparar_vista_bonita(df_log.iloc[::-1])
         st.dataframe(df_log_vista, column_config=CONFIG_PORCENTAJES, use_container_width=True, hide_index=True)
     else:
         st.info("Aún no has guardado pronósticos en la pestaña 'Jornada de Hoy'.")
@@ -256,16 +271,26 @@ with tab3:
         equipos = sorted(stats_eq.index.tolist())
         col1, col2 = st.columns(2)
         with col1:
-            eq_loc = st.selectbox("Equipo Local", equipos, index=equipos.index("BOS") if "BOS" in equipos else 0)
-            bajas_sim_loc = st.multiselect(f"Bajas en {eq_loc}", gmsc_jug.loc[eq_loc].index.tolist())
+            eq_loc = st.selectbox(
+                "Equipo Local", equipos,
+                index=equipos.index("BOS") if "BOS" in equipos else 0,
+                format_func=lambda x: NOMBRES_EQUIPOS.get(x, x)
+            )
+            bajas_sim_loc = st.multiselect(f"Bajas en {NOMBRES_EQUIPOS.get(eq_loc, eq_loc)}", gmsc_jug.loc[eq_loc].index.tolist())
         with col2:
-            eq_vis = st.selectbox("Equipo Visitante", equipos, index=equipos.index("LAL") if "LAL" in equipos else 1)
-            bajas_sim_vis = st.multiselect(f"Bajas en {eq_vis}", gmsc_jug.loc[eq_vis].index.tolist())
+            eq_vis = st.selectbox(
+                "Equipo Visitante", equipos,
+                index=equipos.index("LAL") if "LAL" in equipos else 1,
+                format_func=lambda x: NOMBRES_EQUIPOS.get(x, x)
+            )
+            bajas_sim_vis = st.multiselect(f"Bajas en {NOMBRES_EQUIPOS.get(eq_vis, eq_vis)}", gmsc_jug.loc[eq_vis].index.tolist())
 
         if eq_loc != eq_vis:
             p_loc, _, _ = calcular_probabilidad(
                 paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab,
                 eq_loc, eq_vis, bajas_sim_loc, bajas_sim_vis, datetime.now().strftime("%Y-%m-%d")
             )
-            st.subheader(f"Resultado estimado: {eq_loc} {p_loc:.1%} — {1 - p_loc:.1%} {eq_vis}")
+            nom_loc = NOMBRES_EQUIPOS.get(eq_loc, eq_loc)
+            nom_vis = NOMBRES_EQUIPOS.get(eq_vis, eq_vis)
+            st.subheader(f"Resultado estimado: {nom_loc} {p_loc:.1%} — {1 - p_loc:.1%} {nom_vis}")
             st.progress(float(p_loc))
