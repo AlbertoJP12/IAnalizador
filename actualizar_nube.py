@@ -36,10 +36,13 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
         info_marcador = {}
         for c in competitors:
             ab = norm_abrev(c["team"]["abbreviation"])
+            ls = c.get("linescores", [])
+            q_vals = [int(float(ls[i]["value"])) if len(ls) > i else None for i in range(4)]
             info_marcador[ab] = {
                 "TEAM_ID": int(c["team"]["id"]),
                 "PTS": int(c.get("score", 0)),
                 "WL": "W" if c.get("winner") else "L",
+                "Q1": q_vals[0], "Q2": q_vals[1], "Q3": q_vals[2], "Q4": q_vals[3],
             }
 
         equipos_ab = list(info_marcador.keys())
@@ -67,6 +70,8 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
                 "GAME_ID": game_id, "TEAM_ID": info_marcador[ab]["TEAM_ID"],
                 "TEAM_ABBREVIATION": ab, "GAME_DATE": fecha_iso,
                 "WL": info_marcador[ab]["WL"], "PTS": info_marcador[ab]["PTS"],
+                "Q1": info_marcador[ab]["Q1"], "Q2": info_marcador[ab]["Q2"],
+                "Q3": info_marcador[ab]["Q3"], "Q4": info_marcador[ab]["Q4"],
                 "FGA": fga, "FTA": fta, "OREB": oreb, "REB": reb, "TOV": tov,
                 "PLUS_MINUS": info_marcador[ab]["PLUS_MINUS"],
             })
@@ -85,6 +90,7 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
                 fgm, fga = parse_split(vals.get("FG", "0-0"))
                 fg3m, fg3a = parse_split(vals.get("3PT", "0-0"))
                 ftm, fta = parse_split(vals.get("FT", "0-0"))
+                min_str = str(vals.get("MIN", "0")).split(":")[0]
 
                 nuevos_jug.append({
                     "GAME_ID": game_id,
@@ -92,6 +98,7 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
                     "PLAYER_NAME": ath["athlete"]["displayName"],
                     "TEAM_ABBREVIATION": ab,
                     "GAME_DATE": fecha_iso,
+                    "MIN": float(min_str) if min_str.isdigit() else 0.0,
                     "PTS": int(float(vals.get("PTS", 0))),
                     "FGM": fgm, "FGA": fga,
                     "FG3M": fg3m, "FG3A": fg3a,
@@ -113,6 +120,12 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
 def main():
     df_eq = pd.read_csv("cache_equipos.csv")
     df_jug = pd.read_csv("cache_jugadores.csv")
+
+    for col in ["Q1", "Q2", "Q3", "Q4"]:
+        if col not in df_eq.columns:
+            df_eq[col] = None
+    if "MIN" not in df_jug.columns:
+        df_jug["MIN"] = None
 
     df_eq["GAME_ID"] = df_eq["GAME_ID"].astype(str)
     df_jug["GAME_ID"] = df_jug["GAME_ID"].astype(str)
