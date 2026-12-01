@@ -5,6 +5,7 @@ import requests
 import pandas as pd
 import streamlit as st
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from nba_api.stats.endpoints import leaguegamelog, playergamelogs
 
 st.set_page_config(page_title="NBA Predictor IA v3", page_icon="🏀", layout="wide")
@@ -178,10 +179,17 @@ paquete = cargar_modelo()
 tab1, tab2, tab3 = st.tabs(["📅 Jornada de Hoy", "📊 Bitácora y Aciertos", "🧪 Simulador de Duelos"])
 
 with tab1:
-    hoy = datetime.now().strftime("%Y-%m-%d")
-    incluir_doubtful = st.checkbox("Incluir jugadores 'Doubtful' como baja", value=True)
+    fecha_mx = datetime.now(ZoneInfo("America/Mexico_City")).date()
+    col_f, col_chk = st.columns([1, 2])
+    with col_f:
+        fecha_sel = st.date_input("Fecha de la jornada", value=fecha_mx)
+    with col_chk:
+        st.write("")
+        incluir_doubtful = st.checkbox("Incluir jugadores 'Doubtful' como baja", value=True)
 
-    if st.button("🚀 Analizar partidos de hoy y guardar en bitácora", type="primary"):
+    hoy = fecha_sel.strftime("%Y-%m-%d")
+
+    if st.button("🚀 Analizar partidos de esta fecha y guardar en bitácora", type="primary"):
         with st.spinner("Calculando probabilidades y descargando bajas en vivo..."):
             stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, origen = cargar_datos_temporada()
             bajas_espn = obtener_bajas_espn(incluir_doubtful)
@@ -231,7 +239,7 @@ with tab1:
                 df_guardado.to_csv(ARCHIVO_LOG, index=False)
                 st.success(f"✅ {len(df_hoy)} pronósticos guardados en {ARCHIVO_LOG}")
             else:
-                st.warning("No hay partidos programados para hoy.")
+                st.warning("No hay partidos programados para esta fecha.")
 
 with tab2:
     if st.button("🔄 Verificar resultados oficiales"):
@@ -286,9 +294,10 @@ with tab3:
             bajas_sim_vis = st.multiselect(f"Bajas en {NOMBRES_EQUIPOS.get(eq_vis, eq_vis)}", gmsc_jug.loc[eq_vis].index.tolist())
 
         if eq_loc != eq_vis:
+            fecha_sim = datetime.now(ZoneInfo("America/Mexico_City")).strftime("%Y-%m-%d")
             p_loc, _, _ = calcular_probabilidad(
                 paquete, stats_eq, ultima_fecha, gmsc_jug, fuerza_hab,
-                eq_loc, eq_vis, bajas_sim_loc, bajas_sim_vis, datetime.now().strftime("%Y-%m-%d")
+                eq_loc, eq_vis, bajas_sim_loc, bajas_sim_vis, fecha_sim
             )
             nom_loc = NOMBRES_EQUIPOS.get(eq_loc, eq_loc)
             nom_vis = NOMBRES_EQUIPOS.get(eq_vis, eq_vis)
