@@ -1,4 +1,3 @@
-import os
 import time
 import requests
 import pandas as pd
@@ -22,8 +21,7 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
     url_sb = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={fecha_str}"
     sb = requests.get(url_sb, timeout=15).json()
 
-    nuevos_eq = []
-    nuevos_jug = []
+    nuevos_eq, nuevos_jug = [], []
 
     for ev in sb.get("events", []):
         comp = ev.get("competitions", [{}])[0]
@@ -35,7 +33,6 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
         if len(competitors) < 2:
             continue
 
-        # Puntos y ganador desde el marcador principal
         info_marcador = {}
         for c in competitors:
             ab = norm_abrev(c["team"]["abbreviation"])
@@ -51,12 +48,10 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
             info_marcador[e1]["PLUS_MINUS"] = info_marcador[e1]["PTS"] - info_marcador[e2]["PTS"]
             info_marcador[e2]["PLUS_MINUS"] = info_marcador[e2]["PTS"] - info_marcador[e1]["PTS"]
 
-        # Box score detallado del partido
         url_sum = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={game_id}"
         summary = requests.get(url_sum, timeout=15).json()
         box = summary.get("boxscore", {})
 
-        # 1. Estadísticas por equipo
         for t in box.get("teams", []):
             ab = norm_abrev(t["team"]["abbreviation"])
             if ab not in info_marcador:
@@ -69,21 +64,13 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
             tov = int(float(stats_dict.get("turnovers", 0)))
 
             nuevos_eq.append({
-                "GAME_ID": game_id,
-                "TEAM_ID": info_marcador[ab]["TEAM_ID"],
-                "TEAM_ABBREVIATION": ab,
-                "GAME_DATE": fecha_iso,
-                "WL": info_marcador[ab]["WL"],
-                "PTS": info_marcador[ab]["PTS"],
-                "FGA": fga,
-                "FTA": fta,
-                "OREB": oreb,
-                "REB": reb,
-                "TOV": tov,
+                "GAME_ID": game_id, "TEAM_ID": info_marcador[ab]["TEAM_ID"],
+                "TEAM_ABBREVIATION": ab, "GAME_DATE": fecha_iso,
+                "WL": info_marcador[ab]["WL"], "PTS": info_marcador[ab]["PTS"],
+                "FGA": fga, "FTA": fta, "OREB": oreb, "REB": reb, "TOV": tov,
                 "PLUS_MINUS": info_marcador[ab]["PLUS_MINUS"],
             })
 
-        # 2. Estadísticas individuales por jugador
         for p_team in box.get("players", []):
             ab = norm_abrev(p_team["team"]["abbreviation"])
             stat_block = p_team.get("statistics", [{}])[0]
@@ -96,6 +83,7 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
                     continue
                 vals = dict(zip(cols, ath["stats"]))
                 fgm, fga = parse_split(vals.get("FG", "0-0"))
+                fg3m, fg3a = parse_split(vals.get("3PT", "0-0"))
                 ftm, fta = parse_split(vals.get("FT", "0-0"))
 
                 nuevos_jug.append({
@@ -105,12 +93,12 @@ def descargar_partidos_espn_fecha(fecha_dt: datetime):
                     "TEAM_ABBREVIATION": ab,
                     "GAME_DATE": fecha_iso,
                     "PTS": int(float(vals.get("PTS", 0))),
-                    "FGM": fgm,
-                    "FGA": fga,
-                    "FTM": ftm,
-                    "FTA": fta,
+                    "FGM": fgm, "FGA": fga,
+                    "FG3M": fg3m, "FG3A": fg3a,
+                    "FTM": ftm, "FTA": fta,
                     "OREB": int(float(vals.get("OREB", 0))),
                     "DREB": int(float(vals.get("DREB", 0))),
+                    "REB": int(float(vals.get("REB", 0))),
                     "STL": int(float(vals.get("STL", 0))),
                     "AST": int(float(vals.get("AST", 0))),
                     "BLK": int(float(vals.get("BLK", 0))),
@@ -128,6 +116,8 @@ def main():
 
     df_eq["GAME_ID"] = df_eq["GAME_ID"].astype(str)
     df_jug["GAME_ID"] = df_jug["GAME_ID"].astype(str)
+    df_eq["GAME_DATE"] = pd.to_datetime(df_eq["GAME_DATE"], format="mixed").dt.strftime("%Y-%m-%d")
+    df_jug["GAME_DATE"] = pd.to_datetime(df_jug["GAME_DATE"], format="mixed").dt.strftime("%Y-%m-%d")
 
     ultima_fecha = pd.to_datetime(df_eq["GAME_DATE"]).max().date()
     hoy = datetime.utcnow().date()
@@ -136,7 +126,6 @@ def main():
     todos_eq, todos_jug = [], []
 
     while fecha_cursor <= hoy:
-        print(f"Consultando partidos finalizados del {fecha_cursor}...")
         eq_dia, jug_dia = descargar_partidos_espn_fecha(datetime.combine(fecha_cursor, datetime.min.time()))
         todos_eq.extend(eq_dia)
         todos_jug.extend(jug_dia)
@@ -144,24 +133,17 @@ def main():
 
     if todos_eq:
         df_nuevos_eq = pd.DataFrame(todos_eq)
-        # Evitamos duplicar partidos ya existentes
-        ids_existentes = set(df_eq["GAME_ID"].unique())
-        df_nuevos_eq = df_nuevos_eq[~df_nuevos_eq["GAME_ID"].isin(ids_existentes)]
-
+        df_nuevos_eq = df_nuevos_eq[~df_nuevos_eq["GAME_ID"].isin(set(df_eq["GAME_ID"]))]
         if not df_nuevos_eq.empty:
             df_eq = pd.concat([df_eq, df_nuevos_eq], ignore_index=True)
             df_eq.to_csv("cache_equipos.csv", index=False)
-            print(f"✅ Se agregaron {len(df_nuevos_eq) // 2} partidos nuevos a cache_equipos.csv")
 
     if todos_jug:
         df_nuevos_jug = pd.DataFrame(todos_jug)
-        ids_jug_existentes = set(df_jug["GAME_ID"].unique())
-        df_nuevos_jug = df_nuevos_jug[~df_nuevos_jug["GAME_ID"].isin(ids_jug_existentes)]
-
+        df_nuevos_jug = df_nuevos_jug[~df_nuevos_jug["GAME_ID"].isin(set(df_jug["GAME_ID"]))]
         if not df_nuevos_jug.empty:
             df_jug = pd.concat([df_jug, df_nuevos_jug], ignore_index=True)
             df_jug.to_csv("cache_jugadores.csv", index=False)
-            print(f"✅ Se agregaron {len(df_nuevos_jug)} registros individuales a cache_jugadores.csv")
 
 if __name__ == "__main__":
     main()
