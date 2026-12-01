@@ -189,7 +189,7 @@ def cargar_datos_temporada():
         else:
             raise RuntimeError("NBA.com bloqueó la conexión en la nube y no se encontraron los archivos cache CSV.")
 
-    log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"])
+    log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"], format="mixed")
     log_eq["GANO"] = (log_eq["WL"] == "W").astype(int)
     log_eq["POSESIONES"] = log_eq["FGA"] + 0.44 * log_eq["FTA"] - log_eq["OREB"] + log_eq["TOV"]
     log_eq["OFF_RTG"] = 100 * (log_eq["PTS"] / log_eq["POSESIONES"])
@@ -207,7 +207,7 @@ def cargar_datos_temporada():
     stats_eq = pd.concat([prom_5, prom_15], axis=1)
     ultima_fecha = df_eq.groupby("TEAM_ABBREVIATION")["GAME_DATE"].max()
 
-    log_jug["GAME_DATE"] = pd.to_datetime(log_jug["GAME_DATE"])
+    log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"], format="mixed")
     log_jug = log_jug.sort_values(["PLAYER_ID", "GAME_DATE"]).reset_index(drop=True)
     log_jug["GMSC"] = (
         log_jug["PTS"] + 0.4 * log_jug["FGM"] - 0.7 * log_jug["FGA"]
