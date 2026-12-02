@@ -16,11 +16,10 @@ try:
     import psycopg2
 except ImportError:  # la app sigue funcionando sin base de datos (solo no guarda pronósticos)
     psycopg2 = None
-
-st.set_page_config(page_title="NBA Predictor IA v3", page_icon="🏀", layout="wide")
+st.set_page_config(page_title="NBA Predictor IA v4", page_icon="🏀", layout="wide")
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
-ARCHIVO_MODELO = os.path.join(CARPETA, "modelo_nba_v3.pkl")
+ARCHIVO_MODELO = os.path.join(CARPETA, "modelo_nba_v4.pkl")
 TZ_MX = ZoneInfo("America/Mexico_City")
 
 # Columnas de jugadores que realmente se usan (el CSV trae 72; leerlas todas es desperdicio)
@@ -287,7 +286,7 @@ def verificar_resultados() -> tuple:
 # --------------------------------------------------------------------------------------
 # Interfaz
 # --------------------------------------------------------------------------------------
-st.title("🏀 Analizador Predictivo NBA — Modelo v3")
+st.title("🏀 Analizador Predictivo NBA — Modelo v4")
 try:
     paquete = cargar_modelo()
 except Exception as e:

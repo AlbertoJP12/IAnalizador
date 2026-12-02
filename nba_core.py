@@ -1,16 +1,16 @@
 """Lógica de estadísticas, probabilidad y proyecciones. Sin Streamlit, para poder probarla.
 
-IMPORTANTE: las features de `calcular_probabilidad` deben seguir calculándose igual que
-cuando se entrenó modelo_nba_v3.pkl. Aquí solo se corrigieron errores de datos (orden de
-juegos, nombres de jugadores, fuga de información); las definiciones no cambian.
+Compatible tanto con modelo_nba_v3.pkl como con modelo_nba_v4.pkl.
 """
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from nba_utils import emparejar_lesionados
 
-# --- Parámetros heurísticos (antes eran números sueltos dentro de las funciones) ---------
+# --- Parámetros heurísticos ----------------------------------------------------------
 PESO_CUARTOS_BASE = [0.256, 0.252, 0.248, 0.244]   # reparto de puntos si no hay linescores
 PESO_ATAQUE, PESO_DEFENSA_RIVAL = 0.55, 0.45        # mezcla ataque propio / defensa rival
 TOPE_RATIO_BAJAS = 0.45                             # máx. proporción de fuerza perdida
@@ -28,6 +28,9 @@ class DatosTemporada:
     stats_jug: pd.DataFrame     # promedios ponderados por jugador (5 y 15 juegos)
     stats_cuartos: dict         # {equipo: {"ANOT": [4], "PERM": [4]}}
     datos_hasta: pd.Timestamp   # fecha del último juego usado
+    net_split_loc: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    net_split_vis: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    partidos_elo: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     def plantilla(self, equipo: str) -> pd.Series:
         """Jugadores del equipo ordenados de mayor a menor Game Score."""
@@ -36,12 +39,29 @@ class DatosTemporada:
         return self.gmsc_jug.loc[equipo].sort_values(ascending=False)
 
 
-def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None) -> DatosTemporada:
-    """Calcula todas las estadísticas usando SOLO juegos anteriores a `fecha_corte`.
+def _calcular_elo(partidos_elo: pd.DataFrame, elo_base: dict | None = None) -> dict:
+    """Reproduce el Elo dinámico exacto de entrenar_modelo.py hasta la fecha de corte."""
+    elo = defaultdict(lambda: 1500.0)
+    if elo_base:
+        for eq, val in elo_base.items():
+            elo[eq] = float(val)
+    if partidos_elo is None or partidos_elo.empty:
+        return elo
 
-    Sin fecha de corte, al analizar un día cuyos partidos ya se jugaron el modelo "veía"
-    el resultado (fuga de información) y los descansos salían en 0 días.
-    """
+    for r in partidos_elo.itertuples(index=False):
+        loc, vis = r.LOC, r.VIS
+        e_loc, e_vis = elo[loc], elo[vis]
+        esperado_loc = 1.0 / (1.0 + 10.0 ** ((e_vis - (e_loc + 55.0)) / 400.0))
+        mov = abs(r.PTS_LOC - r.PTS_VIS)
+        mult_mov = np.log(mov + 1.0) * (2.2 / ((e_loc - e_vis) * 0.001 * (1 if r.GANO_LOC else -1) + 2.2))
+        delta = 20.0 * max(0.5, min(mult_mov, 2.5)) * (r.GANO_LOC - esperado_loc)
+        elo[loc] += delta
+        elo[vis] -= delta
+    return elo
+
+
+def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None) -> DatosTemporada:
+    """Calcula todas las estadísticas usando SOLO juegos anteriores a `fecha_corte`."""
     log_eq, log_jug = log_eq.copy(), log_jug.copy()
     log_eq["GAME_DATE"] = pd.to_datetime(log_eq["GAME_DATE"], format="mixed")
     log_jug["GAME_DATE"] = pd.to_datetime(log_jug["GAME_DATE"], format="mixed")
@@ -54,9 +74,9 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
 
     # --- Equipos ---------------------------------------------------------------------
     log_eq["GANO"] = (log_eq["WL"] == "W").astype(int)
-    log_eq["POSESIONES"] = log_eq["FGA"] + 0.44 * log_eq["FTA"] - log_eq["OREB"] + log_eq["TOV"]
+    log_eq["POSESIONES"] = (log_eq["FGA"] + 0.44 * log_eq["FTA"] - log_eq["OREB"] + log_eq["TOV"]).clip(lower=1.0)
     log_eq["OFF_RTG"] = 100 * (log_eq["PTS"] / log_eq["POSESIONES"])
-    log_eq["TS_PCT"] = log_eq["PTS"] / (2 * (log_eq["FGA"] + 0.44 * log_eq["FTA"]))
+    log_eq["TS_PCT"] = log_eq["PTS"] / (2 * (log_eq["FGA"] + 0.44 * log_eq["FTA"]).clip(lower=1.0))
 
     cols_q = [c for c in ["Q1", "Q2", "Q3", "Q4"] if c in log_eq.columns]
     for c in cols_q:
@@ -67,8 +87,6 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
     df_eq = pd.merge(log_eq, rivales, on="GAME_ID")
     df_eq = df_eq[df_eq["TEAM_ID"] != df_eq["RIVAL_ID"]].copy()
     df_eq["NET_RTG"] = df_eq["OFF_RTG"] - df_eq["DEF_RTG"]
-    # Antes se ordenaba por TEAM_ID: con IDs de NBA y de ESPN mezclados, "los últimos 5
-    # juegos" de 26 de 30 equipos NO eran los más recientes. Se ordena por equipo y fecha.
     df_eq = df_eq.sort_values(["TEAM_ABBREVIATION", "GAME_DATE", "GAME_ID"]).reset_index(drop=True)
 
     metricas = ["OFF_RTG", "DEF_RTG", "NET_RTG", "TS_PCT", "REB", "TOV", "PLUS_MINUS", "GANO", "POSESIONES"]
@@ -77,6 +95,29 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
     prom_15 = por_eq.tail(15).groupby("TEAM_ABBREVIATION")[metricas].mean().add_suffix("_15")
     stats_eq = pd.concat([prom_5, prom_15], axis=1)
     ultima_fecha = por_eq["GAME_DATE"].max()
+
+    # Splits Local/Visitante (últimos 10 juegos en esa condición) + tabla cronológica para Elo
+    if "MATCHUP" in df_eq.columns:
+        df_eq["ES_LOCAL"] = df_eq["MATCHUP"].astype(str).str.contains("vs.", regex=False).astype(int)
+        net_split_loc = (
+            df_eq[df_eq["ES_LOCAL"] == 1].groupby("TEAM_ABBREVIATION")
+            .tail(10).groupby("TEAM_ABBREVIATION")["NET_RTG"].mean()
+        )
+        net_split_vis = (
+            df_eq[df_eq["ES_LOCAL"] == 0].groupby("TEAM_ABBREVIATION")
+            .tail(10).groupby("TEAM_ABBREVIATION")["NET_RTG"].mean()
+        )
+        locs = df_eq[df_eq["ES_LOCAL"] == 1][["GAME_ID", "GAME_DATE", "TEAM_ABBREVIATION", "PTS", "GANO"]].rename(
+            columns={"TEAM_ABBREVIATION": "LOC", "PTS": "PTS_LOC", "GANO": "GANO_LOC"}
+        )
+        viss = df_eq[df_eq["ES_LOCAL"] == 0][["GAME_ID", "GAME_DATE", "TEAM_ABBREVIATION", "PTS"]].rename(
+            columns={"TEAM_ABBREVIATION": "VIS", "PTS": "PTS_VIS"}
+        )
+        partidos_elo = locs.merge(viss, on=["GAME_ID", "GAME_DATE"]).sort_values(["GAME_DATE", "GAME_ID"]).reset_index(drop=True)
+    else:
+        net_split_loc = stats_eq["NET_RTG_15"]
+        net_split_vis = stats_eq["NET_RTG_15"]
+        partidos_elo = pd.DataFrame()
 
     # Promedios reales por cuarto (últimos 12 juegos con linescores); si no hay, reparto fijo
     stats_cuartos = {}
@@ -110,9 +151,18 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
         + 0.3 * log_jug["DREB"] + log_jug["STL"] + 0.7 * log_jug["AST"]
         + 0.7 * log_jug["BLK"] - 0.4 * log_jug["PF"] - log_jug["TOV"]
     )
+
+    datos_hasta = log_eq["GAME_DATE"].max()
     clave = ["TEAM_ABBREVIATION", "PLAYER_NAME"]
     por_jug = log_jug.groupby(clave)
-    gmsc_jug = por_jug.tail(15).groupby(clave)["GMSC"].mean()
+
+    # Para fuerza habitual, solo considerar el equipo más reciente de cada jugador activo (<= 35 días)
+    ult_reg = log_jug.groupby("PLAYER_ID").last().reset_index()
+    activos = ult_reg[ult_reg["GAME_DATE"] >= datos_hasta - pd.Timedelta(days=35)]
+    pares_activos = set(zip(activos["TEAM_ABBREVIATION"], activos["PLAYER_NAME"]))
+
+    gmsc_todos = por_jug.tail(15).groupby(clave)["GMSC"].mean()
+    gmsc_jug = gmsc_todos[gmsc_todos.index.isin(pares_activos)] if pares_activos else gmsc_todos
     fuerza_hab = gmsc_jug.groupby(level=0).agg(lambda s: s.nlargest(9).sum())
 
     cols_proj = ["PTS", "REB", "AST", "FG3M", "STOCKS", "GMSC"]
@@ -122,8 +172,13 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
     stats_jug["ULTIMO_JUEGO"] = por_jug["GAME_DATE"].max()
     stats_jug = stats_jug.reset_index()
 
-    return DatosTemporada(stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, stats_jug, stats_cuartos,
-                          datos_hasta=log_eq["GAME_DATE"].max())
+    return DatosTemporada(
+        stats_eq, ultima_fecha, gmsc_jug, fuerza_hab, stats_jug, stats_cuartos,
+        datos_hasta=datos_hasta,
+        net_split_loc=net_split_loc,
+        net_split_vis=net_split_vis,
+        partidos_elo=partidos_elo,
+    )
 
 
 def calcular_probabilidad(paquete, datos: DatosTemporada, loc, vis, bajas_loc, bajas_vis, fecha_str):
@@ -145,10 +200,19 @@ def calcular_probabilidad(paquete, datos: DatosTemporada, loc, vis, bajas_loc, b
     f_loc, f_vis = fh_loc - imp_loc, fh_vis - imp_vis
 
     s_loc, s_vis = datos.stats_eq.loc[loc], datos.stats_eq.loc[vis]
-    desc_loc = min((fecha_dt - datos.ultima_fecha.loc[loc]).days, 7)
-    desc_vis = min((fecha_dt - datos.ultima_fecha.loc[vis]).days, 7)
+    desc_loc = max(1, min((fecha_dt - datos.ultima_fecha.loc[loc]).days, 7))
+    desc_vis = max(1, min((fecha_dt - datos.ultima_fecha.loc[vis]).days, 7))
+
+    # Features adicionales del Modelo v4 (Elo + splits Local/Visitante + TS%)
+    elo = _calcular_elo(datos.partidos_elo, paquete.get("elo_inicio_temporada"))
+    elo_loc, elo_vis = float(elo.get(loc, 1500.0)), float(elo.get(vis, 1500.0))
+    split_loc = datos.net_split_loc.get(loc, s_loc["NET_RTG_15"])
+    split_vis = datos.net_split_vis.get(vis, s_vis["NET_RTG_15"])
+    split_loc = float(s_loc["NET_RTG_15"] if pd.isna(split_loc) else split_loc)
+    split_vis = float(s_vis["NET_RTG_15"] if pd.isna(split_vis) else split_vis)
 
     fila = {
+        "ELO_LOC": elo_loc, "ELO_VIS": elo_vis, "DIF_ELO": elo_loc - elo_vis,
         "DIAS_DESCANSO_LOC": desc_loc, "ES_B2B_LOC": int(desc_loc == 1),
         "FUERZA_ACTIVA_LOC": f_loc, "IMPACTO_BAJAS_LOC": imp_loc,
         "DIAS_DESCANSO_VIS": desc_vis, "ES_B2B_VIS": int(desc_vis == 1),
@@ -157,7 +221,9 @@ def calcular_probabilidad(paquete, datos: DatosTemporada, loc, vis, bajas_loc, b
         **{f"{k}_VIS": v for k, v in s_vis.items() if k not in ["POSESIONES_5", "POSESIONES_15"]},
         "DIF_NET_RTG_15": s_loc["NET_RTG_15"] - s_vis["NET_RTG_15"],
         "DIF_NET_RTG_5": s_loc["NET_RTG_5"] - s_vis["NET_RTG_5"],
+        "DIF_TS_15": s_loc["TS_PCT_15"] - s_vis["TS_PCT_15"],
         "DIF_WIN_15": s_loc["GANO_15"] - s_vis["GANO_15"],
+        "DIF_SPLIT_NET_10": split_loc - split_vis,
         "DIF_DESCANSO": desc_loc - desc_vis,
         "DIF_FUERZA_ACTIVA": f_loc - f_vis,
         "DIF_IMPACTO_BAJAS": imp_vis - imp_loc,
@@ -190,7 +256,6 @@ def calcular_probabilidad(paquete, datos: DatosTemporada, loc, vis, bajas_loc, b
 
 def proyectar_jugadores_partido(datos: DatosTemporada, eq, rival, bajas_eq, es_local: bool, fecha_corte=None):
     plantilla = datos.stats_jug[datos.stats_jug["TEAM_ABBREVIATION"] == eq].copy()
-    # Quien lleva semanas sin jugar (traspasado, cortado, lesión larga) ya no cuenta en la proyección
     referencia = pd.Timestamp(fecha_corte) if fecha_corte is not None else datos.datos_hasta
     plantilla = plantilla[plantilla["ULTIMO_JUEGO"] >= referencia - pd.Timedelta(days=DIAS_MAX_INACTIVO)]
     if plantilla.empty:
