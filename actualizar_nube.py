@@ -81,9 +81,10 @@ def procesar_juego(ev: dict, fecha_iso: str):
     if len(competidores) != 2:
         raise ValueError("el juego no tiene 2 equipos")
 
-    marcador = {}
+    marcador, es_local = {}, {}
     for c in competidores:
         ab = norm_abrev(c["team"]["abbreviation"])
+        es_local[ab] = c.get("homeAway") == "home"
         ls = c.get("linescores", [])
         marcador[ab] = {
             "PTS": a_int(c.get("score")), "WL": "W" if c.get("winner") else "L",
@@ -112,6 +113,10 @@ def procesar_juego(ev: dict, fecha_iso: str):
         })
     if len(filas_eq) != 2:
         raise ValueError("boxscore de equipos incompleto")
+    for fila in filas_eq:  # sin MATCHUP se pierde quién fue local, y eso hace falta para evaluar el modelo
+        rival = next(f["TEAM_ABBREVIATION"] for f in filas_eq if f is not fila)
+        fila["MATCHUP"] = (f"{fila['TEAM_ABBREVIATION']} vs. {rival}" if es_local[fila["TEAM_ABBREVIATION"]]
+                           else f"{fila['TEAM_ABBREVIATION']} @ {rival}")
 
     for p_team in box.get("players", []):
         ab = norm_abrev(p_team["team"]["abbreviation"])
