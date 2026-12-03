@@ -156,9 +156,9 @@ def construir_dataset(df_eq: pd.DataFrame, df_jug: pd.DataFrame):
                 if eq_act == ab and (fecha - ultima_fecha_jug[pid]).days <= 35 and len(hist_gmsc[pid]) >= 3:
                     candidatos.append((pid, float(np.mean(hist_gmsc[pid]))))
             candidatos.sort(key=lambda x: x[1], reverse=True)
-            top9 = candidatos[:9]
-            f_hab = sum(v for _, v in top9)
-            imp = sum(v for pid, v in top9 if pid not in presentes)
+            top6 = candidatos[:6]
+            f_hab = sum(v for _, v in top6)
+            imp = sum(v for pid, v in top6 if pid not in presentes)
             return f_hab - imp, imp
 
         fa_loc, ib_loc = evaluar_plantilla(loc)
@@ -210,8 +210,7 @@ FEATURES_V4 = [
     "OFF_RTG_15_LOC", "DEF_RTG_15_LOC", "OFF_RTG_15_VIS", "DEF_RTG_15_VIS",
     "DIF_NET_RTG_15", "DIF_NET_RTG_5", "DIF_TS_15", "DIF_WIN_15", "DIF_SPLIT_NET_10",
     "DIAS_DESCANSO_LOC", "DIAS_DESCANSO_VIS", "ES_B2B_LOC", "ES_B2B_VIS", "DIF_DESCANSO",
-    "FUERZA_ACTIVA_LOC", "FUERZA_ACTIVA_VIS", "DIF_FUERZA_ACTIVA",
-    "IMPACTO_BAJAS_LOC", "IMPACTO_BAJAS_VIS", "DIF_IMPACTO_BAJAS",
+    "DIF_FUERZA_ACTIVA", "DIF_IMPACTO_BAJAS",
 ]
 
 

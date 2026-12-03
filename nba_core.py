@@ -40,7 +40,11 @@ class DatosTemporada:
 
 
 def _calcular_elo(partidos_elo: pd.DataFrame, elo_base: dict | None = None) -> dict:
-    """Reproduce el Elo dinámico exacto de entrenar_modelo.py hasta la fecha de corte."""
+    """Elo dinámico hasta la fecha de corte, partiendo del Elo de inicio de temporada guardado en el .pkl.
+
+    OJO: se asume que replica el Elo usado al entrenar el v4, pero el script de entrenamiento no está
+    en el repositorio, así que no se ha podido verificar fórmula por fórmula (K=20, ventaja local 55).
+    """
     elo = defaultdict(lambda: 1500.0)
     if elo_base:
         for eq, val in elo_base.items():
@@ -98,7 +102,10 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
 
     # Splits Local/Visitante (últimos 10 juegos en esa condición) + tabla cronológica para Elo
     if "MATCHUP" in df_eq.columns:
-        df_eq["ES_LOCAL"] = df_eq["MATCHUP"].astype(str).str.contains("vs.", regex=False).astype(int)
+        # Filas sin MATCHUP (NaN): no se sabe si fueron locales. Antes se contaban como visitante
+        # (NaN -> "nan" -> ES_LOCAL=0), contaminando los splits y sacando el juego del Elo.
+        es_local = df_eq["MATCHUP"].astype(str).str.contains("vs.", regex=False)
+        df_eq["ES_LOCAL"] = np.where(df_eq["MATCHUP"].notna(), es_local.astype(int), -1)
         net_split_loc = (
             df_eq[df_eq["ES_LOCAL"] == 1].groupby("TEAM_ABBREVIATION")
             .tail(10).groupby("TEAM_ABBREVIATION")["NET_RTG"].mean()
@@ -163,7 +170,7 @@ def preparar_datos(log_eq: pd.DataFrame, log_jug: pd.DataFrame, fecha_corte=None
 
     gmsc_todos = por_jug.tail(15).groupby(clave)["GMSC"].mean()
     gmsc_jug = gmsc_todos[gmsc_todos.index.isin(pares_activos)] if pares_activos else gmsc_todos
-    fuerza_hab = gmsc_jug.groupby(level=0).agg(lambda s: s.nlargest(9).sum())
+    fuerza_hab = gmsc_jug.groupby(level=0).agg(lambda s: s.nlargest(6).sum())
 
     cols_proj = ["PTS", "REB", "AST", "FG3M", "STOCKS", "GMSC"]
     p5 = por_jug.tail(5).groupby(clave)[cols_proj].mean()
@@ -187,13 +194,14 @@ def calcular_probabilidad(paquete, datos: DatosTemporada, loc, vis, bajas_loc, b
     fecha_dt = pd.to_datetime(fecha_str)
 
     def perdida(eq, lista):
-        """Game Score que pierde el equipo por sus bajas + lista de bajas que no se pudieron ubicar."""
+        """Game Score que pierde el equipo por sus bajas del top-6 + lista de bajas sin ubicar."""
         plantilla = datos.plantilla(eq)
         emparejados = emparejar_lesionados(lista, plantilla.index)
-        encontrados = {n for n in emparejados.values() if n}
+        top6 = plantilla.head(6)
+        encontrados = {n for n in emparejados.values() if n and n in top6.index}
         sin_emparejar = [n for n, par in emparejados.items() if par is None]
-        return float(plantilla[list(encontrados)].sum()) if encontrados else 0.0, sin_emparejar
-
+        return float(top6[list(encontrados)].sum()) if encontrados else 0.0, sin_emparejar
+    
     imp_loc, sin_loc = perdida(loc, bajas_loc)
     imp_vis, sin_vis = perdida(vis, bajas_vis)
     fh_loc, fh_vis = float(datos.fuerza_hab.get(loc, 0.0)), float(datos.fuerza_hab.get(vis, 0.0))

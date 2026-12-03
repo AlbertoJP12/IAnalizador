@@ -1,13 +1,18 @@
-"""Diagnóstico del modelo. Uso:  python diagnostico_modelo.py [YYYY-MM-DD]
+"""Diagnóstico del modelo. Uso:
+    python diagnostico_modelo.py                      # último modelo_nba_v*.pkl, desde ~25 días tras el inicio
+    python diagnostico_modelo.py --modelo modelo_nba_v3.pkl --desde 2026-11-15
 
-1) DERIVA: compara la media/desviación de cada feature HOY contra las que vio el modelo al
-   entrenar (el StandardScaler las guarda). Si no coinciden, la feature se calcula distinto
-   en producción que en el entrenamiento, o la liga cambió.
-2) BACKTEST: reconstruye cada juego ya jugado usando solo datos anteriores a su fecha y
-   compara el modelo contra reglas triviales. OJO: no hay historial de lesiones, así que
-   IMPACTO_BAJAS queda en 0 en el backtest.
+1) DERIVA: compara la media/desviación de cada feature HOY contra las del entrenamiento
+   (v4: `stats_entrenamiento` del .pkl; v3: el StandardScaler). Si no coinciden, la feature
+   se calcula distinto en producción que al entrenar, o la liga cambió.
+2) BACKTEST: reconstruye cada juego ya jugado con datos anteriores a su fecha y compara el
+   modelo contra reglas triviales. No hay historial de lesiones: IMPACTO_BAJAS queda en 0.
+   Si el modelo se entrenó con juegos de esta misma temporada, no es 100% fuera de muestra.
 """
+import argparse
+import glob
 import os
+import re
 import sys
 import warnings
 
@@ -38,10 +43,27 @@ def logloss(p, y):
     return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
 
-def main(desde=None):
-    paquete = joblib.load(os.path.join(RAIZ, "modelo_nba_v3.pkl"))
+def ultimo_modelo() -> str:
+    archivos = glob.glob(os.path.join(RAIZ, "modelo_nba_v*.pkl"))
+    if not archivos:
+        sys.exit("No hay ningún modelo_nba_v*.pkl en la carpeta.")
+    return max(archivos, key=lambda f: int(re.search(r"_v(\d+)", f).group(1)))
+
+
+def stats_de_entrenamiento(paquete, feats) -> pd.DataFrame:
+    """media y desviación de cada feature durante el entrenamiento."""
+    if "stats_entrenamiento" in paquete:                      # modelos v4+
+        return pd.DataFrame(paquete["stats_entrenamiento"]).T.loc[feats]
+    sc = paquete["modelo"].named_steps["standardscaler"]      # modelos v1-v3 (Pipeline con scaler)
+    return pd.DataFrame({"mean": sc.mean_, "std": sc.scale_}, index=feats)
+
+
+def main(ruta_modelo=None, desde=None):
+    ruta_modelo = ruta_modelo or ultimo_modelo()
+    paquete = joblib.load(ruta_modelo)
     modelo, feats = paquete["modelo"], paquete["features"]
-    sc = modelo.named_steps["standardscaler"]
+    ent = stats_de_entrenamiento(paquete, feats)
+
     eq = U.limpiar_equipos(pd.read_csv(os.path.join(RAIZ, "cache_equipos.csv")))
     jg = U.limpiar_jugadores(pd.read_csv(os.path.join(RAIZ, "cache_jugadores.csv")))
 
@@ -51,15 +73,20 @@ def main(desde=None):
     loc = eq[es_local][["GAME_ID", "GAME_DATE", "TEAM_ABBREVIATION", "WL"]].rename(
         columns={"TEAM_ABBREVIATION": "LOC", "WL": "WL_LOC"})
     vis = eq[es_visita][["GAME_ID", "TEAM_ABBREVIATION"]].rename(columns={"TEAM_ABBREVIATION": "VIS"})
-    juegos = loc.merge(vis, on="GAME_ID").query("GAME_DATE >= @desde").sort_values("GAME_DATE")
-    sin_local = eq["GAME_ID"].nunique() - len(loc.merge(vis, on="GAME_ID"))
-    print(f"Modelo entrenado con {int(sc.n_samples_seen_)} partidos | juegos a evaluar desde {desde}: {len(juegos)}"
-          f" ({sin_local} juegos sin dato de local/visitante omitidos)")
+    todos = loc.merge(vis, on="GAME_ID")
+    juegos = todos[todos["GAME_DATE"] >= desde].sort_values("GAME_DATE")
+
+    print(f"Modelo: {os.path.basename(ruta_modelo)} | entrenado con {paquete.get('n_partidos', '?')} partidos")
+    if "metricas_test" in paquete:
+        m = paquete["metricas_test"]
+        print("Métricas de test guardadas en el .pkl: " + ", ".join(f"{k}={float(v):.4f}" for k, v in m.items()))
+    print(f"Juegos a evaluar desde {desde}: {len(juegos)} "
+          f"({eq['GAME_ID'].nunique() - len(todos)} juegos sin dato de local/visitante omitidos)")
     if juegos.empty:
         return
 
     cap = _Captura(modelo)
-    pq, filas = {"modelo": cap, "features": feats}, []
+    pq, filas = {**paquete, "modelo": cap}, []          # {**paquete}: conserva elo_inicio_temporada, etc.
     for fecha, g in juegos.groupby("GAME_DATE"):
         datos = core.preparar_datos(eq, jg, fecha)      # solo juegos anteriores a `fecha`
         for r in g.itertuples():
@@ -69,9 +96,9 @@ def main(desde=None):
     X, y = pd.concat(cap.X, ignore_index=True)[feats], np.array(filas)
 
     # ---------------- 1) Deriva ----------------
-    mu, sd = pd.Series(sc.mean_, index=feats), pd.Series(sc.scale_, index=feats)
-    t = pd.DataFrame({"media_entren": mu, "media_hoy": X.mean(), "desv_entren": sd, "desv_hoy": X.std(),
-                      "z_media": (X.mean() - mu) / sd, "ratio_desv": X.std() / sd})
+    t = pd.DataFrame({"media_entren": ent["mean"], "media_hoy": X.mean(), "desv_entren": ent["std"], "desv_hoy": X.std()})
+    t["z_media"] = (t.media_hoy - t.media_entren) / t.desv_entren
+    t["ratio_desv"] = t.desv_hoy / t.desv_entren
     mal = t[(t.z_media.abs() > 0.5) | (t.ratio_desv < 0.6) | (t.ratio_desv > 1.7)]
     print(f"\n=== 1) DERIVA: {len(mal)} de {len(feats)} features no se parecen a las del entrenamiento ===")
     print(mal.round(2).to_string() if len(mal) else "ninguna")
@@ -79,17 +106,21 @@ def main(desde=None):
     # ---------------- 2) Backtest ----------------
     p = modelo.predict_proba(X)[:, 1]
     rng = np.random.default_rng(0)
+
     def ic(aciertos):
         m = [aciertos[rng.integers(0, len(aciertos), len(aciertos))].mean() for _ in range(3000)]
         return f"[{np.percentile(m, 2.5):.0%}, {np.percentile(m, 97.5):.0%}]"
-    ac_modelo = ((p >= 0.5) == y).astype(float)
-    ac_net = ((X["DIF_NET_RTG_15"].values > 0) == y).astype(float)
-    ac_loc = y.astype(float)
+
+    reglas = {"modelo": ((p >= 0.5) == y).astype(float),
+              "regla 'mejor NET_RTG_15'": ((X["DIF_NET_RTG_15"].values > 0) == y).astype(float)}
+    if "DIF_ELO" in X.columns:
+        reglas["regla 'mejor Elo'"] = ((X["DIF_ELO"].values > 0) == y).astype(float)
+    reglas["'siempre local'"] = y.astype(float)
+
     print(f"\n=== 2) BACKTEST ({len(y)} juegos, sin bajas históricas) ===")
     print(f"  Local ganó realmente: {y.mean():.1%} | el modelo predijo en promedio: {p.mean():.1%}")
-    print(f"  Accuracy modelo:               {ac_modelo.mean():.1%}  IC95% {ic(ac_modelo)}")
-    print(f"  Accuracy 'mejor NET_RTG_15':   {ac_net.mean():.1%}  IC95% {ic(ac_net)}   <- regla trivial")
-    print(f"  Accuracy 'siempre local':      {ac_loc.mean():.1%}")
+    for nombre, ac in reglas.items():
+        print(f"  Accuracy {nombre:<26} {ac.mean():.1%}  IC95% {ic(ac)}")
     print(f"  Log-loss modelo {logloss(p, y):.3f} | moneda 50/50 {logloss(np.full(len(y), .5), y):.3f}"
           f" | Brier modelo {np.mean((p - y) ** 2):.3f} (azar 0.250)")
     tabla = pd.DataFrame({"p": p, "y": y, "tramo": pd.cut(p, [0, .4, .5, .6, .7, 1])})
@@ -100,5 +131,8 @@ def main(desde=None):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else None)
-
+    ap = argparse.ArgumentParser(description="Diagnóstico del modelo NBA")
+    ap.add_argument("--modelo", help="ruta a un modelo_nba_v*.pkl (por defecto, el de versión más alta)")
+    ap.add_argument("--desde", help="fecha inicial YYYY-MM-DD del backtest")
+    args = ap.parse_args()
+    main(args.modelo, args.desde)

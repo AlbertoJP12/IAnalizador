@@ -73,6 +73,22 @@ def cuartos_de(fecha_iso: str) -> dict:
     return mapa
 
 
+def matchups_de(fecha_iso: str) -> dict:
+    """{(fecha, EQUIPO): 'EQ vs. RIVAL' (local) | 'EQ @ RIVAL' (visitante)} de los juegos terminados ese día."""
+    mapa = {}
+    for ev in scoreboard(fecha_iso).get("events", []):
+        if not juego_terminado(ev):
+            continue
+        comps = ev["competitions"][0].get("competitors", [])
+        if len(comps) != 2:
+            continue
+        abrevs = [norm_abrev(c["team"]["abbreviation"]) for c in comps]
+        for i, c in enumerate(comps):
+            propio, rival = abrevs[i], abrevs[1 - i]
+            mapa[(fecha_iso, propio)] = f"{propio} vs. {rival}" if c.get("homeAway") == "home" else f"{propio} @ {rival}"
+    return mapa
+
+
 def procesar_juego(ev: dict, fecha_iso: str):
     """Convierte un juego de ESPN en filas de equipos y jugadores. Lanza ValueError si está incompleto."""
     comp = ev["competitions"][0]
@@ -145,23 +161,31 @@ def procesar_juego(ev: dict, fecha_iso: str):
     return filas_eq, filas_jug
 
 
-def rellenar_cuartos(df_eq: pd.DataFrame) -> pd.DataFrame:
-    """Completa Q1-Q4 en filas que no los tienen (p. ej. las que vinieron de NBA.com)."""
-    faltan = df_eq[df_eq["Q1"].isna()]
+def rellenar_faltantes(df_eq: pd.DataFrame) -> pd.DataFrame:
+    """Completa Q1-Q4 y MATCHUP (quién fue local) en filas que no los tienen.
+
+    Sin MATCHUP el juego queda fuera del Elo y de los splits local/visitante del modelo v4.
+    """
+    if "MATCHUP" not in df_eq.columns:
+        df_eq["MATCHUP"] = np.nan
+    faltan = df_eq[df_eq["Q1"].isna() | df_eq["MATCHUP"].isna()]
     if faltan.empty:
         return df_eq
     fechas = sorted(faltan["GAME_DATE"].unique())[-DIAS_BACKFILL_Q:]
-    mapa = {}
+    cuartos, matchups = {}, {}
     for f in fechas:
         try:
-            mapa.update(cuartos_de(f))
+            cuartos.update(cuartos_de(f))
+            matchups.update(matchups_de(f))
         except Exception as e:
-            print(f"  aviso: no se pudieron leer cuartos de {f}: {e}")
+            print(f"  aviso: no se pudo leer el marcador de {f}: {e}")
         time.sleep(PAUSA / 2)
     for idx, r in faltan.iterrows():
-        q = mapa.get((r["GAME_DATE"], r["TEAM_ABBREVIATION"]))
-        if q:
-            df_eq.loc[idx, COLS_Q] = q
+        clave = (r["GAME_DATE"], r["TEAM_ABBREVIATION"])
+        if pd.isna(r["Q1"]) and clave in cuartos:
+            df_eq.loc[idx, COLS_Q] = cuartos[clave]
+        if pd.isna(r["MATCHUP"]) and clave in matchups:
+            df_eq.loc[idx, "MATCHUP"] = matchups[clave]
     return df_eq
 
 
@@ -209,7 +233,7 @@ def main() -> int:
     if nuevos_eq:
         df_eq = pd.concat([df_eq, pd.DataFrame(nuevos_eq)], ignore_index=True)
         df_jug = pd.concat([df_jug, pd.DataFrame(nuevos_jug)], ignore_index=True)
-    df_eq = rellenar_cuartos(limpiar_equipos(df_eq))
+    df_eq = rellenar_faltantes(limpiar_equipos(df_eq))
     df_jug = limpiar_jugadores(df_jug)
 
     df_eq.to_csv(RUTA_EQ, index=False)
