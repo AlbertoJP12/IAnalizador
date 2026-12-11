@@ -1,0 +1,40 @@
+name: Registrar pronósticos pre-partido
+
+on:
+  schedule:
+    # Cada 30 min de 11:00 a 22:30 hora CDMX (UTC-6)
+    - cron: '0,30 17-23 * * *'
+    - cron: '0,30 0-4 * * *'
+  workflow_dispatch:
+    inputs:
+      forzar:
+        description: 'Ignorar la ventana de 75 min (todos los partidos "pre" del día)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: registrar-pronosticos
+  cancel-in-progress: false
+
+jobs:
+  registrar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Instalar dependencias
+        run: pip install pandas numpy requests scikit-learn==1.9.1 joblib psycopg2-binary tzdata
+
+      - name: Registrar pronósticos y calificar resultados
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python registrar_automatico.py ${{ inputs.forzar && '--forzar' || '' }}

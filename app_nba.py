@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 
 import nba_core as core
-from nba_utils import (NOMBRES_EQUIPOS, bajas_espn, cartelera_espn, limpiar_equipos,
+from nba_utils import (SQL_COLUMNAS_NUEVAS, SQL_CREAR_TABLA, SQL_UPSERT, NOMBRES_EQUIPOS, bajas_espn, cartelera_espn, limpiar_equipos,
                        limpiar_jugadores, temporada_de)
 
 try:
@@ -83,41 +83,11 @@ def cursor_db():
 def inicializar_tabla() -> bool:
     """Crea la tabla una sola vez por proceso (antes se ejecutaba en cada consulta)."""
     with cursor_db() as cur:
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS pronosticos_nba (
-            game_id VARCHAR(32) PRIMARY KEY,
-            fecha VARCHAR(10) NOT NULL,
-            local VARCHAR(10) NOT NULL,
-            visitante VARCHAR(10) NOT NULL,
-            prob_local DOUBLE PRECISION NOT NULL,
-            prob_vis DOUBLE PRECISION NOT NULL,
-            pick_ia VARCHAR(10) NOT NULL,
-            confianza DOUBLE PRECISION NOT NULL,
-            bajas_loc TEXT,
-            bajas_vis TEXT,
-            ganador_real VARCHAR(10),
-            acerto INTEGER
-        );""")
+        cur.execute(SQL_CREAR_TABLA)
         # Columnas añadidas después: seguras para filas existentes (quedan en NULL)
-        cur.execute("ALTER TABLE pronosticos_nba ADD COLUMN IF NOT EXISTS hora_registro TEXT;")
-        cur.execute("ALTER TABLE pronosticos_nba ADD COLUMN IF NOT EXISTS version_modelo TEXT;")
+        for sql in SQL_COLUMNAS_NUEVAS:
+            cur.execute(sql)
     return True
-
-
-# El WHERE evita sobrescribir un pronóstico que ya fue calificado: antes, volver a pulsar
-# "Analizar" después del partido cambiaba el pick pero dejaba el resultado, falseando la efectividad.
-SQL_UPSERT = """
-INSERT INTO pronosticos_nba (game_id, fecha, local, visitante, prob_local, prob_vis,
-                             pick_ia, confianza, bajas_loc, bajas_vis, ganador_real, acerto,
-                             hora_registro, version_modelo)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, %s, %s)
-ON CONFLICT (game_id) DO UPDATE SET
-    prob_local = EXCLUDED.prob_local, prob_vis = EXCLUDED.prob_vis,
-    pick_ia = EXCLUDED.pick_ia, confianza = EXCLUDED.confianza,
-    bajas_loc = EXCLUDED.bajas_loc, bajas_vis = EXCLUDED.bajas_vis,
-    hora_registro = EXCLUDED.hora_registro, version_modelo = EXCLUDED.version_modelo
-WHERE pronosticos_nba.ganador_real IS NULL;
-"""
 
 
 def guardar_pronosticos_db(df: pd.DataFrame) -> int:
@@ -253,7 +223,7 @@ def analizar_jornada(fecha_str: str, incluir_doubtful: bool) -> dict:
             "PICK_IA": loc if prob_loc >= 0.5 else vis, "CONFIANZA": round(max(prob_loc, prob_vis), 4),
             "BAJAS_LOC": ", ".join(b_loc) if b_loc else "Ninguna",
             "BAJAS_VIS": ", ".join(b_vis) if b_vis else "Ninguna",
-            "FINALIZADO": j["FINALIZADO"],
+            "FINALIZADO": j["FINALIZADO"], "ESTADO": j.get("ESTADO", "pre"),
         })
         filas_cuartos.append({
             "PARTIDO": f"{nombre(vis)} @ {nombre(loc)}",
@@ -340,11 +310,12 @@ with tab1:
             elif es_pasada or not db_disponible():
                 aviso = ("info", "Pronósticos calculados, sin guardar en la base de datos.")
             else:
-                por_jugar = df_hoy[~df_hoy["FINALIZADO"]]  # un partido ya terminado no es un pronóstico real
+                # un partido terminado o en curso no es un pronóstico real
+                por_jugar = df_hoy[~df_hoy["FINALIZADO"] & ~df_hoy["ESTADO"].isin(["in", "post"])]
                 try:
                     n = guardar_pronosticos_db(por_jugar) if not por_jugar.empty else 0
                     omitidos = len(df_hoy) - len(por_jugar)
-                    extra = f" ({omitidos} ya finalizados no se guardaron)" if omitidos else ""
+                    extra = f" ({omitidos} ya iniciados o finalizados no se guardaron)" if omitidos else ""
                     aviso = ("success", f"✅ {n} pronósticos guardados en Neon PostgreSQL{extra}.")
                 except Exception as e:
                     aviso = ("error", f"Se calculó, pero no se pudo guardar en la base de datos: {e}")

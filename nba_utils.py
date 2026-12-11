@@ -5,7 +5,7 @@ No importa Streamlit a propósito: así se puede usar y probar desde cualquier l
 import re
 import time
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import requests
@@ -94,6 +94,40 @@ def bajas_espn(incluir_doubtful: bool = True) -> dict:
     return bajas
 
 
+SQL_CREAR_TABLA = """
+CREATE TABLE IF NOT EXISTS pronosticos_nba (
+    game_id VARCHAR(32) PRIMARY KEY,
+    fecha VARCHAR(10) NOT NULL,
+    local VARCHAR(10) NOT NULL,
+    visitante VARCHAR(10) NOT NULL,
+    prob_local DOUBLE PRECISION NOT NULL,
+    prob_vis DOUBLE PRECISION NOT NULL,
+    pick_ia VARCHAR(10) NOT NULL,
+    confianza DOUBLE PRECISION NOT NULL,
+    bajas_loc TEXT,
+    bajas_vis TEXT,
+    ganador_real VARCHAR(10),
+    acerto INTEGER
+);"""
+SQL_COLUMNAS_NUEVAS = (
+    "ALTER TABLE pronosticos_nba ADD COLUMN IF NOT EXISTS hora_registro TEXT;",
+    "ALTER TABLE pronosticos_nba ADD COLUMN IF NOT EXISTS version_modelo TEXT;",
+)
+# El WHERE evita sobrescribir un pronóstico ya calificado
+SQL_UPSERT = """
+INSERT INTO pronosticos_nba (game_id, fecha, local, visitante, prob_local, prob_vis,
+                             pick_ia, confianza, bajas_loc, bajas_vis, ganador_real, acerto,
+                             hora_registro, version_modelo)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, %s, %s)
+ON CONFLICT (game_id) DO UPDATE SET
+    prob_local = EXCLUDED.prob_local, prob_vis = EXCLUDED.prob_vis,
+    pick_ia = EXCLUDED.pick_ia, confianza = EXCLUDED.confianza,
+    bajas_loc = EXCLUDED.bajas_loc, bajas_vis = EXCLUDED.bajas_vis,
+    hora_registro = EXCLUDED.hora_registro, version_modelo = EXCLUDED.version_modelo
+WHERE pronosticos_nba.ganador_real IS NULL;
+"""
+
+
 def cartelera_espn(fecha_str: str) -> list:
     """Partidos del día (YYYY-MM-DD). Incluye si ya terminaron y quién ganó."""
     datos = get_json(f"{URL_ESPN}/scoreboard?dates={fecha_str.replace('-', '')}", intentos=2, timeout=10)
@@ -108,11 +142,20 @@ def cartelera_espn(fecha_str: str) -> list:
         loc = abrev_de(lambda e: e.get("homeAway") == "home")
         vis = abrev_de(lambda e: e.get("homeAway") == "away")
         ganador = abrev_de(lambda e: e.get("winner") is True)
-        terminado = bool(comp.get("status", {}).get("type", {}).get("completed", False))
+        tipo = comp.get("status", {}).get("type", {})
+        terminado = bool(tipo.get("completed", False))
+        estado = tipo.get("state") if tipo.get("state") in ("pre", "in", "post") else ("post" if terminado else "pre")
+        try:  # ESPN: "2026-12-11T00:30Z"
+            fecha_utc = datetime.fromisoformat(str(ev.get("date") or comp.get("date")).replace("Z", "+00:00"))
+            if fecha_utc.tzinfo is None:
+                fecha_utc = fecha_utc.replace(tzinfo=timezone.utc)
+        except ValueError:
+            fecha_utc = None
         if loc and vis:
             partidos.append({
                 "GAME_ID": str(ev["id"]), "LOCAL": loc, "VISITANTE": vis,
                 "GANADOR_REAL": ganador if terminado else None, "FINALIZADO": terminado,
+                "ESTADO": estado, "FECHA_UTC": fecha_utc,  # claves nuevas; las anteriores no cambian
             })
     return partidos
 

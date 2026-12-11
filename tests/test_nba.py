@@ -225,3 +225,23 @@ if __name__ == "__main__":
                 fallos += 1
                 print(f"FALLA {nombre}: {type(e).__name__}: {e}")
     sys.exit(1 if fallos else 0)
+
+
+def test_ventana_registro_automatico():
+    from datetime import datetime, timedelta, timezone
+    from registrar_automatico import debe_registrar
+    ahora = datetime(2026, 12, 11, 23, 0, tzinfo=timezone.utc)
+
+    def juego(mins, estado="pre", fin=False):
+        return {"FECHA_UTC": ahora + timedelta(minutes=mins), "ESTADO": estado, "FINALIZADO": fin}
+
+    assert debe_registrar(juego(30), ahora)[0]
+    assert debe_registrar(juego(75), ahora)[0]
+    assert debe_registrar(juego(0), ahora)[0]
+    assert not debe_registrar(juego(76), ahora)[0]
+    assert not debe_registrar(juego(-1), ahora)[0]
+    assert not debe_registrar(juego(30, "in"), ahora)[0]
+    assert not debe_registrar(juego(30, "post", True), ahora)[0]
+    assert not debe_registrar({"ESTADO": "pre", "FINALIZADO": False}, ahora)[0]   # sin hora
+    assert debe_registrar(juego(600), ahora, forzar=True)[0]
+    assert not debe_registrar(juego(30, "in"), ahora, forzar=True)[0]
