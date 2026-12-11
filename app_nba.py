@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -21,6 +22,7 @@ st.set_page_config(page_title="NBA Predictor IA v4", page_icon="🏀", layout="w
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 ARCHIVO_MODELO = os.path.join(CARPETA, "modelo_nba_v4.pkl")
 TZ_MX = ZoneInfo("America/Mexico_City")
+VERSION_MODELO = (re.search(r"_(v\d+)", os.path.basename(ARCHIVO_MODELO)) or [None, "v4"])[1]  # "modelo_nba_v4.pkl" -> "v4"
 
 # Columnas de jugadores que realmente se usan (el CSV trae 72; leerlas todas es desperdicio)
 COLS_JUG = {"PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "TEAM_ABBREVIATION", "GAME_ID", "GAME_DATE", "PTS",
@@ -96,6 +98,9 @@ def inicializar_tabla() -> bool:
             ganador_real VARCHAR(10),
             acerto INTEGER
         );""")
+        # Columnas añadidas después: seguras para filas existentes (quedan en NULL)
+        cur.execute("ALTER TABLE pronosticos_nba ADD COLUMN IF NOT EXISTS hora_registro TEXT;")
+        cur.execute("ALTER TABLE pronosticos_nba ADD COLUMN IF NOT EXISTS version_modelo TEXT;")
     return True
 
 
@@ -103,20 +108,23 @@ def inicializar_tabla() -> bool:
 # "Analizar" después del partido cambiaba el pick pero dejaba el resultado, falseando la efectividad.
 SQL_UPSERT = """
 INSERT INTO pronosticos_nba (game_id, fecha, local, visitante, prob_local, prob_vis,
-                             pick_ia, confianza, bajas_loc, bajas_vis, ganador_real, acerto)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL)
+                             pick_ia, confianza, bajas_loc, bajas_vis, ganador_real, acerto,
+                             hora_registro, version_modelo)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, %s, %s)
 ON CONFLICT (game_id) DO UPDATE SET
     prob_local = EXCLUDED.prob_local, prob_vis = EXCLUDED.prob_vis,
     pick_ia = EXCLUDED.pick_ia, confianza = EXCLUDED.confianza,
-    bajas_loc = EXCLUDED.bajas_loc, bajas_vis = EXCLUDED.bajas_vis
+    bajas_loc = EXCLUDED.bajas_loc, bajas_vis = EXCLUDED.bajas_vis,
+    hora_registro = EXCLUDED.hora_registro, version_modelo = EXCLUDED.version_modelo
 WHERE pronosticos_nba.ganador_real IS NULL;
 """
 
 
 def guardar_pronosticos_db(df: pd.DataFrame) -> int:
     inicializar_tabla()
+    ahora = datetime.now(TZ_MX).strftime("%Y-%m-%d %H:%M")
     filas = [(str(r.GAME_ID), r.FECHA, r.LOCAL, r.VISITANTE, float(r.PROB_LOCAL), float(r.PROB_VIS),
-              r.PICK_IA, float(r.CONFIANZA), r.BAJAS_LOC, r.BAJAS_VIS) for r in df.itertuples(index=False)]
+              r.PICK_IA, float(r.CONFIANZA), r.BAJAS_LOC, r.BAJAS_VIS, ahora, VERSION_MODELO) for r in df.itertuples(index=False)]
     with cursor_db() as cur:
         cur.executemany(SQL_UPSERT, filas)
     leer_historial_db.clear()
@@ -131,7 +139,8 @@ def leer_historial_db() -> pd.DataFrame:
         SELECT fecha AS "FECHA", game_id AS "GAME_ID", local AS "LOCAL", visitante AS "VISITANTE",
                prob_local AS "PROB_LOCAL", prob_vis AS "PROB_VIS", pick_ia AS "PICK_IA",
                confianza AS "CONFIANZA", bajas_loc AS "BAJAS_LOC", bajas_vis AS "BAJAS_VIS",
-               ganador_real AS "GANADOR_REAL", acerto AS "ACERTO"
+               ganador_real AS "GANADOR_REAL", acerto AS "ACERTO",
+               hora_registro AS "HORA_REGISTRO", version_modelo AS "VERSION_MODELO"
         FROM pronosticos_nba ORDER BY fecha DESC, game_id DESC;""")
         filas = cur.fetchall()
         cols = [d[0] for d in cur.description]
@@ -398,7 +407,7 @@ with tab2:
                 c4.metric("Brier", "Pendiente")
             df_log_vista = preparar_vista_bonita(df_log)
             mostrar_tabla(df_log_vista[["FECHA", "VISITANTE", "LOCAL", "PROB_VIS", "PROB_LOCAL", "PICK_IA",
-                                        "CONFIANZA", "GANADOR_REAL", "ACERTO"]],
+                                        "CONFIANZA", "GANADOR_REAL", "ACERTO", "HORA_REGISTRO"]],
                           column_config=CONFIG_PORCENTAJES, hide_index=True)
 
 with tab3:

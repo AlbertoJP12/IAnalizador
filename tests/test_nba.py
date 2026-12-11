@@ -84,13 +84,129 @@ def test_prediccion_con_datos_reales():
         return
     datos = core.preparar_datos(U.limpiar_equipos(pd.read_csv(csv_eq)), U.limpiar_jugadores(pd.read_csv(csv_jug)),
                                 "2099-01-01")
-    paquete = joblib.load(os.path.join(RAIZ, "modelo_nba_v3.pkl"))
+    paquete = joblib.load(os.path.join(RAIZ, "modelo_nba_v4.pkl"))   # el modelo que usa la app
     p, d_loc, d_vis, marc = core.calcular_probabilidad(paquete, datos, "BOS", "LAL", [], ["Jugador Inexistente"], "2099-01-01")
     assert 0.0 < p < 1.0
     assert marc["BAJAS_SIN_EMPAREJAR"] == ["Jugador Inexistente"]
     estrella = datos.plantilla("BOS").index[0]
     p2, *_ = core.calcular_probabilidad(paquete, datos, "BOS", "LAL", [estrella], [], "2099-01-01")
     assert p2 < p                                           # perder a su mejor jugador baja la probabilidad
+
+
+def _omitir(motivo):
+    try:
+        import pytest
+        pytest.skip(motivo)
+    except ImportError:
+        raise _Omitida(motivo)
+
+
+class _Omitida(Exception):
+    pass
+
+
+def test_matchup_vacio_no_se_cuenta_como_visitante():
+    """Un juego sin MATCHUP no se sabe quién fue local: no entra al Elo ni a los splits."""
+    eq = U.limpiar_equipos(_equipos_mezclados())
+    mu = {("22600001", "LAL"): "LAL vs. GSW", ("22600001", "GSW"): "GSW @ LAL",
+          ("401900050", "LAL"): "LAL vs. GSW", ("401900050", "GSW"): "GSW @ LAL"}   # el del 21 queda sin MATCHUP
+    eq["MATCHUP"] = [mu.get((g, t)) for g, t in zip(eq["GAME_ID"], eq["TEAM_ABBREVIATION"])]
+    cols = ["PTS", "FGM", "FGA", "FG3M", "FTM", "FTA", "OREB", "DREB", "REB", "STL", "AST", "BLK", "PF", "TOV"]
+    jug = pd.DataFrame({"PLAYER_ID": [1, 1], "PLAYER_NAME": ["A B", "A B"], "TEAM_ABBREVIATION": ["LAL", "LAL"],
+                        "GAME_ID": ["22600001", "401900050"], "GAME_DATE": ["2026-10-20", "2026-10-30"],
+                        **{c: [5, 5] for c in cols}})
+    d = core.preparar_datos(eq, jug)
+    assert len(d.partidos_elo) == 2
+    assert "LAL" not in d.net_split_vis.index
+
+
+def test_matchups_de_construye_local_y_visitante():
+    import actualizar_nube as A
+    comp = lambda ab, ha: {"team": {"abbreviation": ab}, "homeAway": ha}  # noqa: E731
+    original = A.scoreboard
+    A.scoreboard = lambda f: {"events": [{"competitions": [{"status": {"type": {"completed": True}},
+                              "competitors": [comp("GS", "away"), comp("LAL", "home")]}]}]}
+    try:
+        assert A.matchups_de("2026-11-30") == {("2026-11-30", "GSW"): "GSW @ LAL",
+                                               ("2026-11-30", "LAL"): "LAL vs. GSW"}
+    finally:
+        A.scoreboard = original
+
+
+def test_paridad_entrenamiento_vs_app():
+    """La app (nba_core) debe calcular las MISMAS features que entrenar_modelo.py con los mismos datos.
+
+    Usa datos_historicos/ (no está en git): solo corre en tu PC, que es donde se reentrena.
+    No compara FUERZA_ACTIVA/IMPACTO_BAJAS: al entrenar se usa el historial de la temporada anterior y
+    la app no lo tiene, así que difieren a propósito. Por lo mismo, las ventanas de 15 juegos y los
+    splits solo se comparan cuando el equipo ya lleva 15 juegos (10 en esa condición) esta temporada.
+    """
+    import types
+    hist = os.path.join(RAIZ, "datos_historicos")
+    try:
+        import nba_api  # noqa: F401
+    except ImportError:     # entrenar_modelo lo importa, pero aquí no se descarga nada
+        for n in ["nba_api", "nba_api.stats", "nba_api.stats.endpoints"]:
+            sys.modules.setdefault(n, types.ModuleType(n))
+        sys.modules["nba_api.stats.endpoints"].leaguegamelog = None
+        sys.modules["nba_api.stats.endpoints"].playergamelogs = None
+    import entrenar_modelo as E
+
+    rutas = [(os.path.join(hist, f"equipos_{t}.csv"), os.path.join(hist, f"jugadores_{t}.csv")) for t in E.TEMPORADAS]
+    if not all(os.path.exists(a) and os.path.exists(b) for a, b in rutas):
+        _omitir("sin datos_historicos/")
+    eqs, jgs = [], []
+    for t, (a, b) in zip(E.TEMPORADAS, rutas):
+        eqs.append(pd.read_csv(a).assign(SEASON=t))
+        jgs.append(pd.read_csv(b).assign(SEASON=t))
+    partidos, elo_ini = E.construir_dataset(pd.concat(eqs, ignore_index=True), pd.concat(jgs, ignore_index=True))
+
+    paquete = joblib.load(os.path.join(RAIZ, "modelo_nba_v4.pkl"))
+    feats = paquete["features"]
+    assert list(E.FEATURES_V4) == list(feats), "entrenar_modelo.py y el .pkl no tienen las mismas features"
+    for k, v in elo_ini.items():
+        assert abs(float(paquete["elo_inicio_temporada"][k]) - float(v)) < 1e-6, f"Elo inicial distinto en {k}"
+
+    actual = partidos[partidos["SEASON"] == E.TEMPORADAS[-1]].dropna(subset=feats).copy()
+    actual["FECHA"] = actual["GAME_DATE"].dt.strftime("%Y-%m-%d")
+    fechas = sorted(actual["FECHA"].unique())[-10:]          # últimos 10 días: suficiente y rápido
+
+    eq, jg = U.limpiar_equipos(eqs[-1]), U.limpiar_jugadores(jgs[-1])   # mismos datos que el entrenamiento
+    eq_d = eq.assign(D=pd.to_datetime(eq["GAME_DATE"]))
+
+    def previos(t, f, local=None):
+        g = eq_d[(eq_d["TEAM_ABBREVIATION"] == t) & (eq_d["D"] < pd.Timestamp(f))]
+        if local is not None:
+            g = g[g["MATCHUP"].str.contains(r"vs\." if local else "@")]
+        return len(g)
+
+    class Espia:
+        def predict_proba(self, X):
+            self.X = X
+            return paquete["modelo"].predict_proba(X)
+
+    exactas = ["ELO_LOC", "ELO_VIS", "DIF_ELO", "DIAS_DESCANSO_LOC", "DIAS_DESCANSO_VIS",
+               "ES_B2B_LOC", "ES_B2B_VIS", "DIF_DESCANSO"]
+    de_15 = ["OFF_RTG_15_LOC", "DEF_RTG_15_LOC", "OFF_RTG_15_VIS", "DEF_RTG_15_VIS",
+             "DIF_NET_RTG_15", "DIF_NET_RTG_5", "DIF_TS_15", "DIF_WIN_15"]
+    revisados = 0
+    for f in fechas:
+        datos = core.preparar_datos(eq, jg, f)
+        for r in actual[actual["FECHA"] == f].itertuples():
+            loc, vis = r.TEAM_ABBREVIATION_LOC, r.TEAM_ABBREVIATION_VIS
+            espia = Espia()
+            core.calcular_probabilidad({**paquete, "modelo": espia}, datos, loc, vis, [], [], f)
+            app = espia.X.iloc[0]
+            comparar = list(exactas)
+            if min(previos(loc, f), previos(vis, f)) >= 15:
+                comparar += de_15
+            if previos(loc, f, True) >= 10 and previos(vis, f, False) >= 10:
+                comparar.append("DIF_SPLIT_NET_10")
+            for c in comparar:
+                assert abs(float(app[c]) - float(getattr(r, c))) < 1e-6, \
+                    f"{f} {vis}@{loc}: {c} app={app[c]} entrenamiento={getattr(r, c)}"
+            revisados += 1
+    assert revisados > 0
 
 
 if __name__ == "__main__":
@@ -100,7 +216,12 @@ if __name__ == "__main__":
             try:
                 fn()
                 print(f"OK    {nombre}")
-            except Exception as e:  # noqa: BLE001
+            except _Omitida as e:
+                print(f"OMIT  {nombre}: {e}")
+            except BaseException as e:  # noqa: BLE001
+                if type(e).__name__ == "Skipped":       # pytest.skip
+                    print(f"OMIT  {nombre}: {e}")
+                    continue
                 fallos += 1
                 print(f"FALLA {nombre}: {type(e).__name__}: {e}")
     sys.exit(1 if fallos else 0)

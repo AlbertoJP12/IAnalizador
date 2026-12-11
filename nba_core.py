@@ -1,6 +1,7 @@
 """Lógica de estadísticas, probabilidad y proyecciones. Sin Streamlit, para poder probarla.
 
-Compatible tanto con modelo_nba_v3.pkl como con modelo_nba_v4.pkl.
+Pensado para modelo_nba_v4.pkl (top-6). El v3 se entrenó con top-9 y ya no recibe las mismas features.
+Las features deben calcularse igual que en entrenar_modelo.py: tests/test_nba.py lo verifica.
 """
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ class DatosTemporada:
     stats_eq: pd.DataFrame      # promedios 5 y 15 juegos por equipo
     ultima_fecha: pd.Series     # último juego de cada equipo (antes de la fecha de corte)
     gmsc_jug: pd.Series         # Game Score (15 juegos) indexado por (equipo, jugador)
-    fuerza_hab: pd.Series       # suma del Game Score de los 9 mejores de cada equipo
+    fuerza_hab: pd.Series       # suma del Game Score de los 6 mejores de cada equipo
     stats_jug: pd.DataFrame     # promedios ponderados por jugador (5 y 15 juegos)
     stats_cuartos: dict         # {equipo: {"ANOT": [4], "PERM": [4]}}
     datos_hasta: pd.Timestamp   # fecha del último juego usado
@@ -42,8 +43,8 @@ class DatosTemporada:
 def _calcular_elo(partidos_elo: pd.DataFrame, elo_base: dict | None = None) -> dict:
     """Elo dinámico hasta la fecha de corte, partiendo del Elo de inicio de temporada guardado en el .pkl.
 
-    OJO: se asume que replica el Elo usado al entrenar el v4, pero el script de entrenamiento no está
-    en el repositorio, así que no se ha podido verificar fórmula por fórmula (K=20, ventaja local 55).
+    Misma fórmula que entrenar_modelo.py (K=20, ventaja local 55). Con los mismos datos da el mismo
+    Elo exacto (test_paridad_entrenamiento_vs_app). Un juego sin MATCHUP queda fuera del Elo.
     """
     elo = defaultdict(lambda: 1500.0)
     if elo_base:
